@@ -58,6 +58,9 @@ public static class AppHost
     /// <summary>Optional pixel/edge budget override for the probe (tiny demos exercise multi-image splits).</summary>
     public static LongShotLimits? LongShotProbeLimits { get; set; }
 
+    /// <summary>Environment override for <see cref="StateDirectory"/>, used by UI/screenshot harnesses.</summary>
+    public const string StateDirectoryVariable = "DSHREMOTE_STATE_DIR";
+
     public static string StateDirectory
     {
         get
@@ -66,6 +69,14 @@ public static class AppHost
             if (!string.IsNullOrWhiteSpace(injected))
             {
                 return injected;
+            }
+
+            // A dev harness (demo screenshots, e2e) can point the whole state tree at a scratch directory so
+            // runs are deterministic and never touch the real settings/cache/pairing.
+            var overridden = Environment.GetEnvironmentVariable(StateDirectoryVariable);
+            if (!string.IsNullOrWhiteSpace(overridden))
+            {
+                return overridden!;
             }
 
             var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);

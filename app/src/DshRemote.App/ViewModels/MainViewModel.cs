@@ -50,6 +50,14 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private readonly SessionDraftStore _drafts = new();
     private SessionCacheStore? _cacheStore;
     private bool _isShowingCachedSessions;
+    private SessionAttentionStore? _attention;
+    private bool _isUnreadOnly;
+    private bool _foregroundHooked;
+    private DispatcherTimer? _listPollTimer;
+    private string _shapeSignature = string.Empty;
+
+    /// <summary>Cadence of the list-page refresh. One compact list is ~7 KB gzipped over the gateway.</summary>
+    private static readonly TimeSpan ListPollInterval = TimeSpan.FromSeconds(30);
     private WorkspaceGroupViewModel? _archivedWorkspaceGroup;
     private WorkspaceGroupViewModel? _selectedWorkspaceGroup;
     private string? _selectedWorkspaceId;
@@ -128,6 +136,15 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         CreateSessionCommand = new AsyncRelayCommand(parameter =>
             parameter is WorkspaceGroupViewModel group ? CreateSessionInGroupAsync(group) : Task.CompletedTask);
         ToastCommand = new RelayCommand(() => ToastText = string.Empty);
+        ToggleUnreadOnlyCommand = new RelayCommand(ToggleUnreadOnly);
+
+        // Returning to the foreground is the moment "what finished while I was away" becomes relevant: the
+        // list is rebuilt from a fresh snapshot then, instead of waiting for a manual refresh.
+        if (!_foregroundHooked)
+        {
+            _foregroundHooked = true;
+            PlatformServices.AppForegroundChanged += OnAppForegroundChanged;
+        }
         ToggleArchivedCommand = new RelayCommand(() => IsArchivedExpanded = !IsArchivedExpanded);
         TogglePendingInboxCommand = new RelayCommand(() => IsPendingInboxExpanded = !IsPendingInboxExpanded);
 
@@ -370,6 +387,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         {
             session.UpdatePending(_hub.PendingSummaryFor(session.SessionId));
         }
+
+        // A pending approval/question is the highest-priority marker, so the row states move with it.
+        RefreshAttentionStates();
     }
 
     /// <summary>System back navigation: closes the settings page, is consumed on the chat page, and is
@@ -718,6 +738,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                     nameof(IsSettingsPage),
                     nameof(ShowConnectionBar),
                     nameof(IsSessionsEmpty));
+                UpdateListPolling();
             }
         }
     }
@@ -756,6 +777,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             if (SetProperty(ref _isConnected, value))
             {
                 Raise(nameof(ShowConnectionBar), nameof(CanDisconnect), nameof(ConnectionTone));
+                UpdateListPolling();
             }
         }
     }
@@ -889,6 +911,81 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public bool HasSessions => Sessions.Count > 0;
 
     /// <summary>
+    /// The rows the list actually renders: the selected workspace's sessions, narrowed to the unread ones
+    /// while the "只看待查看" filter is on. <see cref="Sessions"/> keeps every row for lookups.
+    /// </summary>
+    public ObservableCollection<SessionListViewModel> VisibleSessions { get; } = new();
+
+    public ICommand ToggleUnreadOnlyCommand { get; }
+
+    /// <summary>Narrows the list to sessions finished/failed since this phone last read them.</summary>
+    public bool IsUnreadOnly
+    {
+        get => _isUnreadOnly;
+        private set
+        {
+            if (SetProperty(ref _isUnreadOnly, value))
+            {
+                Raise(nameof(HasUnreadEntry), nameof(UnreadEntryText), nameof(IsVisibleSessionsEmpty), nameof(IsUnreadFilterEmpty), nameof(SessionsSummary));
+                RebuildVisibleSessions();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Unread sessions across *every* workspace, not just the one in view: "待查看" is a question about the
+    /// whole desktop — the session that finished while I was away is often in another workspace.
+    /// </summary>
+    public int UnreadCount => Sessions.Count(session => session.IsUnread);
+
+    /// <summary>The header offers the unread entry while anything is unread, or while the filter is on.</summary>
+    public bool HasUnreadEntry => _isUnreadOnly || UnreadCount > 0;
+
+    public string UnreadEntryText => _isUnreadOnly ? "显示全部" : $"{UnreadCount} 个待查看 ›";
+
+    /// <summary>True while the rendered list is empty although the workspace itself is not.</summary>
+    public bool IsVisibleSessionsEmpty => VisibleSessions.Count == 0;
+
+    /// <summary>The unread filter is on and nothing matches: show a way back instead of a blank list.</summary>
+    public bool IsUnreadFilterEmpty => _isUnreadOnly && VisibleSessions.Count == 0;
+
+    private void ToggleUnreadOnly()
+    {
+        if (!_isUnreadOnly && UnreadCount == 0)
+        {
+            return;
+        }
+
+        IsUnreadOnly = !_isUnreadOnly;
+    }
+
+    /// <summary>Rebuilds the rendered list from the selected workspace (+ the unread filter).</summary>
+    private void RebuildVisibleSessions()
+    {
+        VisibleSessions.Clear();
+        if (_isUnreadOnly)
+        {
+            // Cross-workspace on purpose: answering "what did I miss" per workspace would make the user hunt
+            // through the picker for the one that happens to hold the unread sessions.
+            foreach (var session in Sessions
+                         .Where(session => session.IsUnread)
+                         .OrderByDescending(session => session.Summary.UpdatedAt))
+            {
+                VisibleSessions.Add(session);
+            }
+        }
+        else if (SelectedWorkspaceGroup is { } group)
+        {
+            foreach (var session in group.Sessions)
+            {
+                VisibleSessions.Add(session);
+            }
+        }
+
+        Raise(nameof(IsVisibleSessionsEmpty), nameof(IsUnreadFilterEmpty), nameof(HasUnreadEntry), nameof(UnreadEntryText), nameof(SessionsSummary));
+    }
+
+    /// <summary>
     /// True while the visible list came from the on-disk cache and the network refresh is still pending.
     /// The UI uses it for a subtle "offline copy" hint; the list is usable either way.
     /// </summary>
@@ -913,6 +1010,11 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     {
         get
         {
+            if (_isUnreadOnly)
+            {
+                return $"{VisibleSessions.Count} 个待查看 · 全部工作区";
+            }
+
             var sessions = SelectedWorkspaceGroup?.Sessions;
             if (sessions is null || sessions.Count == 0)
             {
@@ -981,6 +1083,19 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         // it. This is what keeps a cold start from looking like "download everything again".
         _cacheStore = SessionCacheStore.ForPairing(pairing);
         _drafts.Attach(_cacheStore);
+
+        // Reading state is per pairing (same namespace as the list cache): load it before hydrating so the
+        // first painted frame already carries "finished, unread" markers instead of them fading in. A
+        // reconnect to the same desktop keeps the in-memory records (they are saved on every change).
+        var attention = SessionAttentionStore.ForPairing(pairing);
+        if (attention is not null &&
+            (_attention is null ||
+             !string.Equals(_attention.DesktopKey, attention.DesktopKey, StringComparison.Ordinal)))
+        {
+            _attention = attention;
+            _attention.Load();
+        }
+
         HydrateFromCache();
 
         // 设置页 can reconnect while a conversation is still open behind it: release that session first so
@@ -1047,14 +1162,18 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
-    private async Task LoadSessionsAsync()
+    private async Task LoadSessionsAsync(bool quiet = false)
     {
         if (_client is null || _disposed)
         {
             return;
         }
 
-        IsListingSessions = true;
+        // A poll must not flash the "刷新中…" spinner every half minute.
+        if (!quiet)
+        {
+            IsListingSessions = true;
+        }
         try
         {
             // Compact list first: the relay trims the ~92% of `projections` the phone never uses and hides
@@ -1092,7 +1211,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 }
             }
 
-            ApplySessionData(sessions, workspaceState);
+            ApplySessionData(sessions, workspaceState, notifyFinishes: true);
 
             // Refresh the offline cache: the next cold start paints this list before the desktop answers.
             _cacheStore ??= SessionCacheStore.ForPairing(_client.Pairing);
@@ -1103,6 +1222,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 subagentsFiltered ? hiddenSubagents : _hiddenSubagentSessionIds.Count,
                 subagentsFiltered);
             _cacheStore?.SaveWorkspace(workspaceState);
+
+            // Reading state is only kept for rows the list still shows (deleted / archived ones are dropped).
+            _attention?.Retain(_allSessionsById.Keys.ToList());
+            _attention?.Save();
             IsShowingCachedSessions = false;
         }
         catch (Exception ex)
@@ -1149,8 +1272,30 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     /// </summary>
     private void ApplySessionData(
         IReadOnlyList<SessionSummary> sessions,
-        DshWorkspaceState? workspaceState)
+        DshWorkspaceState? workspaceState,
+        bool notifyFinishes = false)
     {
+        // Same rows in the same order: merge in place instead of rebuilding. Rebuilding on every 30 s poll
+        // would reset the list's scroll offset and make the workspace picker flicker, which is exactly what
+        // a background refresh must never do.
+        var signature = BuildShapeSignature(sessions, workspaceState);
+        if (signature == _shapeSignature && Sessions.Count > 0)
+        {
+            var visibleQuiet = new List<SessionSummary>(sessions.Count);
+            foreach (var summary in sessions)
+            {
+                if (!SessionFilter.IsSubagent(summary))
+                {
+                    visibleQuiet.Add(summary);
+                }
+            }
+
+            ApplyAttention(visibleQuiet, notifyFinishes);
+            return;
+        }
+
+        _shapeSignature = signature;
+
         Sessions.Clear();
         _hiddenSubagentSessionIds.Clear();
 
@@ -1307,6 +1452,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 }
             }
 
+            // Local reading state: baseline sessions seen for the first time, notice the ones that finished
+            // while the phone was away, then let each row decide which marker to paint.
+            ApplyAttention(visible, notifyFinishes);
+
             _archivedWorkspaceGroup = null;
             WorkspaceGroups.Clear();
             WorkspaceChoices.Clear();
@@ -1348,6 +1497,256 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 nameof(HasSelectedWorkspacePath));
     }
 
+    /// <summary>
+    /// Refreshes the local reading state for the sessions just listed: first-seen rows are baselined as
+    /// read, and a row this phone saw running but now sees idle is the "finished while I was away" case.
+    /// </summary>
+    private void ApplyAttention(IReadOnlyList<SessionSummary> sessions, bool notifyFinishes)
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        foreach (var summary in sessions)
+        {
+            var record = _attention?.Get(summary.SessionId);
+            var wasRunning = record is not null && record.LastSeenRunning;
+            var updated = SessionAttention.Observe(summary, record, now);
+            var state = SessionAttention.Evaluate(summary, updated, _hub.PendingCountFor(summary.SessionId) > 0);
+            _attention?.Put(summary.SessionId, updated);
+            ApplyRowState(summary.SessionId, summary, state);
+
+            // Only for sessions this phone actually saw running, and only when the result is still unread.
+            if (notifyFinishes && record is not null && wasRunning && !summary.Running &&
+                state is SessionAttentionState.Finished or SessionAttentionState.Failed)
+            {
+                NotifyFinishedAway(summary, state);
+            }
+        }
+
+        RefreshAttentionCounters();
+    }
+
+    private void ApplyRowState(string sessionId, SessionSummary summary, SessionAttentionState state)
+    {
+        _allSessionsById[sessionId] = summary;
+        foreach (var row in Sessions)
+        {
+            if (string.Equals(row.SessionId, sessionId, StringComparison.Ordinal))
+            {
+                row.Update(summary, state);
+                break;
+            }
+        }
+    }
+
+    /// <summary>Re-evaluates every row (pending interactions changed, or a session was just read).</summary>
+    private void RefreshAttentionStates()
+    {
+        foreach (var row in Sessions)
+        {
+            var state = SessionAttention.Evaluate(
+                row.Summary,
+                _attention?.Get(row.SessionId),
+                _hub.PendingCountFor(row.SessionId) > 0);
+            row.Update(row.Summary, state);
+        }
+
+        RefreshAttentionCounters();
+    }
+
+    private void RefreshAttentionCounters()
+    {
+        foreach (var group in WorkspaceGroups)
+        {
+            group.RefreshCounters();
+        }
+
+        Raise(
+            nameof(SessionsSummary),
+            nameof(UnreadCount),
+            nameof(HasUnreadEntry),
+            nameof(UnreadEntryText),
+            nameof(IsSessionsEmpty),
+            nameof(IsVisibleSessionsEmpty),
+            nameof(IsUnreadFilterEmpty));
+
+        if (_isUnreadOnly)
+        {
+            RebuildVisibleSessions();
+        }
+    }
+
+    /// <summary>
+    /// Marks everything the session currently holds as read. <paramref name="serverWatermark"/> is a
+    /// server timestamp (a <c>turn/end</c> time), never phone time: the watermark must stay comparable with
+    /// the host's <c>updatedAt</c>.
+    /// </summary>
+    private void MarkSessionRead(string? sessionId, long serverWatermark = 0)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return;
+        }
+
+        var summary = _allSessionsById.TryGetValue(sessionId!, out var known)
+            ? known
+            : FindSessionItem(sessionId!)?.Summary;
+        var updated = SessionAttention.MarkRead(summary, _attention?.Get(sessionId), serverWatermark);
+        _attention?.Put(sessionId!, updated);
+
+        if (summary is not null)
+        {
+            var state = SessionAttention.Evaluate(summary, updated, _hub.PendingCountFor(sessionId) > 0);
+            ApplyRowState(summary.SessionId, summary, state);
+        }
+
+        RefreshAttentionCounters();
+        _attention?.Save();
+    }
+
+    private void NotifyFinishedAway(SessionSummary summary, SessionAttentionState state)
+    {
+        var visible = Page == AppPage.Chat &&
+                      string.Equals(CurrentSession?.SessionId, summary.SessionId, StringComparison.Ordinal);
+        if (visible)
+        {
+            return;
+        }
+
+        var title = string.IsNullOrWhiteSpace(summary.Title) ? "本轮已结束" : summary.Title!;
+        var body = state == SessionAttentionState.Failed
+            ? "本轮以错误结束，点按查看。"
+            : "本轮已完成，点按查看结果。";
+        PlatformIntegration.NotifyTurnFinished(title, body, summary.SessionId, sessionVisible: false);
+    }
+
+    /// <summary>A turn ended in the session on screen: that is read, and a failure is remembered for the
+    /// list's next refresh.</summary>
+    private void OnSessionTurnEnded(object? sender, SessionTurnEndedEventArgs e)
+    {
+        if (sender is not SessionViewModel session)
+        {
+            return;
+        }
+
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        _attention?.Put(
+            session.SessionId,
+            SessionAttention.NoteTurnEnd(_attention?.Get(session.SessionId), e.ServerTime, e.ReasonKind, now));
+
+        MarkSessionRead(session.SessionId, e.ServerTime);
+    }
+
+    private void OnAppForegroundChanged(bool foreground)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        // Background → foreground starts the list poll again; background stops it, so a paused app does no
+        // network work. (Desktop heads never raise this: they are always treated as visible.)
+        UpdateListPolling();
+
+        if (!foreground || !IsConnected || _client is null)
+        {
+            return;
+        }
+
+        // Coming back to the app is exactly when "what finished while I was away" matters; refresh in the
+        // background so the list is current by the time the user looks at it.
+        Dispatcher.UIThread.Post(() => _ = RefreshSessionsInBackgroundAsync());
+    }
+
+    /// <summary>
+    /// Keeps the list page current while it is on screen. Only there, only while connected, and only in the
+    /// foreground: the transcript already streams for the open chat, and a poll per second would be pure
+    /// traffic (one compact list is ~7 KB gzipped over the gateway).
+    /// </summary>
+    private void UpdateListPolling()
+    {
+        var wanted = IsConnected && Page == AppPage.Sessions && !_disposed && PlatformIntegration.IsAppVisible;
+        if (wanted == (_listPollTimer is not null))
+        {
+            return;
+        }
+
+        if (wanted)
+        {
+            _listPollTimer = new DispatcherTimer { Interval = ListPollInterval };
+            _listPollTimer.Tick += OnListPollTick;
+            _listPollTimer.Start();
+            return;
+        }
+
+        _listPollTimer?.Stop();
+        if (_listPollTimer is not null)
+        {
+            _listPollTimer.Tick -= OnListPollTick;
+            _listPollTimer = null;
+        }
+    }
+
+    private void OnListPollTick(object? sender, EventArgs e)
+    {
+        if (_disposed || !IsConnected || IsListingSessions || Page != AppPage.Sessions)
+        {
+            return;
+        }
+
+        // Quiet: no spinner, and ApplySessionData merges in place when the row set is unchanged, so the
+        // list keeps its scroll offset and the picker its selection.
+        _ = RefreshSessionsQuietAsync();
+    }
+
+    private async Task RefreshSessionsQuietAsync()
+    {
+        try
+        {
+            await LoadSessionsAsync(quiet: true).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[Main] quiet refresh failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Identity of the list's *shape* (which rows exist, in which workspace, which are archived). When it is
+    /// unchanged a refresh can update rows in place; when it changes (new/deleted/archived session) the
+    /// grouped list has to be rebuilt.
+    /// </summary>
+    private static string BuildShapeSignature(IReadOnlyList<SessionSummary> sessions, DshWorkspaceState? state)
+    {
+        var builder = new System.Text.StringBuilder(sessions.Count * 24);
+        foreach (var session in sessions)
+        {
+            builder.Append(session.SessionId).Append('|');
+        }
+
+        builder.Append('#');
+        if (state is not null)
+        {
+            foreach (var workspace in state.Workspaces)
+            {
+                builder.Append(workspace.WorkspaceId).Append(':')
+                    .Append(workspace.Title).Append(':')
+                    .Append(workspace.Path).Append(':');
+                foreach (var sessionId in workspace.SessionIds)
+                {
+                    builder.Append(sessionId).Append(',');
+                }
+
+                builder.Append(';');
+            }
+
+            foreach (var archivedId in state.ArchivedSessionIds)
+            {
+                builder.Append(archivedId).Append(',');
+            }
+        }
+
+        return builder.ToString();
+    }
+
     private SessionListViewModel CreateSessionItem(SessionSummary summary, bool isArchived)
         => new(
             summary,
@@ -1376,6 +1775,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             IsArchivedExpanded = false;
         }
 
+        // The picker changed (or the list was rebuilt): re-project the rendered rows, including the
+        // unread-only filter and its counts.
+        RebuildVisibleSessions();
+
         Raise(
             nameof(SelectedWorkspaceName),
             nameof(SelectedWorkspacePath),
@@ -1383,6 +1786,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             nameof(HasSelectedWorkspaceArchived),
             nameof(ArchivedHeaderText),
             nameof(SessionsSummary),
+            nameof(UnreadCount),
+            nameof(HasUnreadEntry),
+            nameof(UnreadEntryText),
             nameof(IsSessionsEmpty),
             nameof(HasSessions));
     }
@@ -1561,10 +1967,15 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             session = new SessionViewModel(_client, item.Summary, BackToListCommand, _hub, Settings, _cacheStore, _drafts);
             session.FollowAbandoned += OnSessionFollowAbandoned;
             session.PromptSent += OnSessionPromptSent;
+            session.TurnEnded += OnSessionTurnEnded;
             CurrentSession = session;
             _hub.ActiveSessionId = item.SessionId;
 
             Page = AppPage.Chat;
+
+            // Opening a session is reading it: clear its marker before the transcript even lands, so the
+            // list is already correct when the user comes back.
+            MarkSessionRead(item.SessionId);
         }
         finally
         {
@@ -1577,6 +1988,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         }
 
         await session.LoadAsync().ConfigureAwait(true);
+
+        // The transcript (and its newest `updatedAt`) is known now; move the watermark to what was read so
+        // a later turn is the only thing that can make the row unread again.
+        MarkSessionRead(item.SessionId);
     }
 
     private Task BackToListAsync()
@@ -1603,6 +2018,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     {
         session.FollowAbandoned -= OnSessionFollowAbandoned;
         session.PromptSent -= OnSessionPromptSent;
+        session.TurnEnded -= OnSessionTurnEnded;
         try
         {
             await session.DisposeAsync().ConfigureAwait(false);
@@ -1916,8 +2332,16 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         }
 
         _disposed = true;
+        PlatformServices.AppForegroundChanged -= OnAppForegroundChanged;
+        if (_listPollTimer is not null)
+        {
+            _listPollTimer.Stop();
+            _listPollTimer.Tick -= OnListPollTick;
+            _listPollTimer = null;
+        }
         await CloseCurrentSessionAsync().ConfigureAwait(false);
         _drafts.Flush();
+        _attention?.Save();
         await DisposeClientAsync(keepStatus: true).ConfigureAwait(false);
         await _hub.DisposeAsync().ConfigureAwait(false);
     }

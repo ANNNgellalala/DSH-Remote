@@ -16,7 +16,7 @@
                   HorizontalAlignment="Stretch">
           <ComboBox.ItemTemplate>
             <DataTemplate>
-              <Grid ColumnDefinitions="*,Auto,Auto" RowDefinitions="Auto,Auto" RowSpacing="1">
+              <Grid ColumnDefinitions="*,Auto,Auto,Auto" RowDefinitions="Auto,Auto" RowSpacing="1">
                 <TextBlock Text="{Binding Title}"
                            Classes="arc-heading"
                            TextTrimming="CharacterEllipsis"
@@ -31,8 +31,18 @@
                 <Border Grid.Column="2"
                         Classes="running-dot"
                         IsVisible="{Binding HasRunningSessions}" />
+                <!-- Finished-but-unread sessions of this workspace. Shown next to the dot, never instead of
+                     it: "something is running" and "something is waiting to be read" are different facts. -->
+                <Border Grid.Column="3"
+                        Classes="unread-pill"
+                        IsVisible="{Binding HasUnreadSessions}">
+                  <StackPanel Orientation="Horizontal" Spacing="3">
+                    <Border Classes="unread-dot" />
+                    <TextBlock Text="{Binding UnreadText}" Classes="unread-pill-text" />
+                  </StackPanel>
+                </Border>
                 <TextBlock Grid.Row="1"
-                           Grid.ColumnSpan="3"
+                           Grid.ColumnSpan="4"
                            Text="{Binding PathText}"
                            Classes="arc-caption"
                            IsVisible="{Binding HasPath}"
@@ -65,9 +75,17 @@
 
     <!-- Summary / workspace toolbar / toast / errors -->
     <StackPanel Grid.Row="1" Margin="16,10,16,6" Spacing="8">
-      <Grid ColumnDefinitions="*,Auto">
+      <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
         <TextBlock Text="{Binding SessionsSummary}" Classes="arc-caption" VerticalAlignment="Center" />
-        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" IsVisible="{Binding IsListingSessions}">
+        <!-- "N 个待查看": the only entry point to the sessions that finished while the phone was away. -->
+        <Button Grid.Column="1"
+                Classes="unread-entry"
+                Command="{Binding ToggleUnreadOnlyCommand}"
+                IsVisible="{Binding HasUnreadEntry}"
+                VerticalAlignment="Center">
+          <TextBlock Text="{Binding UnreadEntryText}" Classes="unread-entry-text" />
+        </Button>
+        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" IsVisible="{Binding IsListingSessions}">
           <acc:ArcSpinner Size="13" StrokeWidth="2" Stroke="{DynamicResource ArcAccent}" />
           <TextBlock Text="刷新中…" Classes="arc-caption" />
         </StackPanel>
@@ -229,7 +247,7 @@
     <ScrollViewer x:Name="SessionScroll" Grid.Row="2" VerticalScrollBarVisibility="Auto" Margin="16,2,16,18">
       <StackPanel Spacing="8">
 
-        <ItemsControl ItemsSource="{Binding SelectedWorkspaceGroup.Sessions}">
+        <ItemsControl ItemsSource="{Binding VisibleSessions}">
           <ItemsControl.ItemTemplate>
             <DataTemplate>
               <!-- Arc's swipe row owns the horizontal gesture: presses are observed in the tunnel
@@ -245,47 +263,63 @@
                                      BorderBrush="{DynamicResource ArcBorderSubtle}"
                                      BorderThickness="1"
                                      CornerRadius="18"
-                                     Padding="14">
+                                     Padding="6,14,14,14">
                 <Button Classes="session-row"
                         Command="{Binding OpenCommand}"
-                        CommandParameter="{Binding}">
-                  <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" RowSpacing="4">
-                    <TextBlock Text="{Binding Title}"
+                        CommandParameter="{Binding}"
+                        AutomationProperties.Name="{Binding AutomationName}">
+                  <!-- Four status channels, all inside the existing layout (docs/session-states-ui.md):
+                       ① 3dp rail in the left padding (title still starts at x=14)
+                       ② the badge slot the running pill already used
+                       ③ the timestamp: dot + colour + weight when unread
+                       ④ title weight -->
+                  <Grid ColumnDefinitions="3,5,*,Auto" RowDefinitions="Auto,Auto" RowSpacing="4">
+                    <Border Grid.RowSpan="2"
+                            Classes="state-rail"
+                            Classes.running="{Binding IsRailRunning}"
+                            Classes.pending="{Binding IsRailPending}"
+                            Classes.finished="{Binding IsUnreadFinished}"
+                            Classes.failed="{Binding IsUnreadFailed}"
+                            IsVisible="{Binding HasAnyState}" />
+                    <TextBlock Grid.Column="2"
+                               Text="{Binding Title}"
                                Classes="arc-body"
-                               FontWeight="Medium"
+                               FontWeight="{Binding TitleFontWeight}"
                                TextTrimming="CharacterEllipsis"
                                MaxLines="1"
                                VerticalAlignment="Center" />
-                    <StackPanel Grid.Column="1"
-                                Orientation="Horizontal"
-                                Spacing="4"
-                                Margin="8,0,0,0"
-                                VerticalAlignment="Center">
-                      <acc:ArcBadge Content="运行中"
-                                    Tone="Success"
-                                    Dot="True"
-                                    IsVisible="{Binding Running}" />
-                      <acc:ArcBadge Content="{Binding PendingText}"
-                                    Tone="Warning"
-                                    Dot="True"
-                                    IsVisible="{Binding HasPending}" />
-                    </StackPanel>
+                    <acc:ArcBadge Grid.Column="3"
+                                  Content="{Binding StateBadgeText}"
+                                  Tone="{Binding StateBadgeTone}"
+                                  Dot="True"
+                                  Margin="8,0,0,0"
+                                  VerticalAlignment="Center"
+                                  IsVisible="{Binding HasStateBadge}" />
                     <TextBlock Grid.Row="1"
+                               Grid.Column="2"
                                Text="{Binding CwdText}"
                                Classes="arc-caption"
                                TextTrimming="CharacterEllipsis"
                                MaxLines="1"
                                VerticalAlignment="Center" />
                     <StackPanel Grid.Row="1"
-                                Grid.Column="1"
+                                Grid.Column="3"
                                 Orientation="Horizontal"
-                                Spacing="8"
+                                Spacing="6"
                                 HorizontalAlignment="Right"
                                 VerticalAlignment="Center">
                       <TextBlock Classes="arc-caption session-model"
                                  Text="{Binding ModelText}"
                                  IsVisible="{Binding $parent[UserControl].DataContext.ShowSessionModel}" />
-                      <TextBlock Text="{Binding UpdatedText}" Classes="arc-caption" />
+                      <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                        <Border Classes="unread-dot"
+                                Classes.failed="{Binding IsUnreadFailed}"
+                                IsVisible="{Binding IsUnread}" />
+                        <TextBlock Classes="arc-caption"
+                                   Classes.unread="{Binding IsUnread}"
+                                   Classes.failed="{Binding IsUnreadFailed}"
+                                   Text="{Binding UpdatedText}" />
+                      </StackPanel>
                     </StackPanel>
                   </Grid>
                 </Button>
@@ -357,6 +391,29 @@
                      Size="Sm"
                      HorizontalAlignment="Center"
                      Command="{Binding RefreshSessionsCommand}" />
+    </StackPanel>
+
+    <!-- Unread filter is on and nothing in this workspace matches -->
+    <StackPanel Grid.Row="2"
+                IsVisible="{Binding IsUnreadFilterEmpty}"
+                VerticalAlignment="Center"
+                HorizontalAlignment="Center"
+                Spacing="10"
+                Margin="24">
+      <TextBlock Text="没有待查看的会话"
+                 Classes="arc-body"
+                 HorizontalAlignment="Center" />
+      <TextBlock Text="所有工作区的会话都已经读过了。"
+                 Classes="arc-caption"
+                 TextWrapping="Wrap"
+                 TextAlignment="Center"
+                 MaxWidth="320"
+                 HorizontalAlignment="Center" />
+      <acc:ArcButton Content="显示全部"
+                     Variant="Secondary"
+                     Size="Sm"
+                     HorizontalAlignment="Center"
+                     Command="{Binding ToggleUnreadOnlyCommand}" />
     </StackPanel>
   </Grid>
 </UserControl>

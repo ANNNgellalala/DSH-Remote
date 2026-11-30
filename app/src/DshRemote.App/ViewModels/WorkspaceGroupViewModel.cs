@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Windows.Input;
+using DshRemote.App.Services;
 using DshRemote.Core;
 
 namespace DshRemote.App.ViewModels;
@@ -59,6 +60,19 @@ public sealed class WorkspaceGroupViewModel : ObservableObject
     /// </summary>
     public bool HasRunningSessions => Sessions.Any(session => session.Running);
 
+    /// <summary>Visible sessions finished/failed since this phone last read them.</summary>
+    public int UnreadCount => Sessions.Count(session => session.IsUnread);
+
+    public bool HasUnreadSessions => UnreadCount > 0;
+
+    /// <summary>Badge text for the picker pill ("2", "12"); empty when nothing is unread.</summary>
+    public string UnreadText => UnreadCount.ToString(System.Globalization.CultureInfo.CurrentCulture);
+
+    /// <summary>Rows blocked on the user (approval / question), across this workspace.</summary>
+    public int NeedsInputCount => Sessions.Count(session => session.State == SessionAttentionState.NeedsInput);
+
+    public bool HasNeedsInputSessions => NeedsInputCount > 0;
+
     public string CountText => Count.ToString(System.Globalization.CultureInfo.CurrentCulture);
 
     public bool IsExpanded
@@ -86,6 +100,11 @@ public sealed class WorkspaceGroupViewModel : ObservableObject
             nameof(Count),
             nameof(HasSessions),
             nameof(HasRunningSessions),
+            nameof(UnreadCount),
+            nameof(HasUnreadSessions),
+            nameof(UnreadText),
+            nameof(NeedsInputCount),
+            nameof(HasNeedsInputSessions),
             nameof(CountText),
             nameof(HeaderText));
     }

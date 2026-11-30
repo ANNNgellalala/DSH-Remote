@@ -165,12 +165,17 @@ pwsh -File scripts/build-apk.ps1 -Install
 
 **Release（签名、可长期侧载）**
 
+正式发布的签名密钥在仓库外（`D:\keys\dshremote-release.p12`），口令与指纹见
+`D:\keys\dshremote-release-签名信息.md`；一条命令完成「构建 → 签名 → 上传」：
+
 ```powershell
-pwsh -File scripts/gen-signing-key.ps1            # 一次性；记下密码
-$env:DSHREMOTE_KEYSTORE_PASS = '<password>'
-pwsh -File scripts/build-release-apk.ps1 -DisplayVersion 0.2.0 -VersionCode 2
-adb install -r -t .\dist\apk\dshremote-0.2.0-2-arm64-release.apk
+pwsh -File D:\keys\build-release-dshremote.ps1 -DisplayVersion 1.8.7 -VersionCode 47 -Publish
+adb install -r -t .\dist\apk\dshremote-1.8.7-47-arm64-release.apk
 ```
+
+只想在本机构建（不发布）：去掉 `-Publish`，或直接用
+`scripts/build-release-apk.ps1` 并设置 `DSHREMOTE_KEYSTORE_PATH` / `DSHREMOTE_KEYSTORE_PASS`。
+`scripts/gen-signing-key.ps1` 生成的 `app/keys/release.keystore` 仅供开发自用，不要用于发布。
 
 Release 构建形态：`arm64-v8a`、APK（非 AAB）、`SdkOnly` 裁剪、本地 keystore 签名；脚本会打印体积、SHA-256 与 apksigner 验证结果。
 

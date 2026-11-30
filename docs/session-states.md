@@ -233,46 +233,49 @@ public static SessionAttentionState Evaluate(
   - 有运行中 → 绿点（沿用）；
   - 有未读但无运行 → 紫药丸 + 数字；
   - 两者都有 → **并排**（绿点在前）——「有在跑」和「有没看」是两个问题，不能互相替代。
-- 排序：P1 保持宿主顺序（`workspace.SessionIds`），只做视觉强调；P1.5 增加设置项
-  「未读会话置顶」（`SessionAttentionState` 优先级 → `UpdatedAt` 倒序），在
-  `WorkspaceGroupViewModel.Sessions` 层重排，不改 ItemsControl 绑定。
+- 排序：保持宿主顺序（`workspace.SessionIds`），只做视觉强调。「未读会话置顶」尚未做——
+  若要做，应在 `WorkspaceGroupViewModel.Sessions` 层重排，不改 ItemsControl 绑定，且不设开关。
 
-### 6.3 筛选（P2）
+### 6.3 筛选（已实现）
 
-「只看待查看」需要把 `ItemsControl` 的数据源从 `SelectedWorkspaceGroup.Sessions` 换成
-`MainViewModel.VisibleSessions`（扁平、可筛选、可排序）。P1 不做，因为它是结构性改动，
-且 §6.2 的置顶 + 计数已经能解决「找不到跑完的会话」。
+`ItemsControl` 的数据源已从 `SelectedWorkspaceGroup.Sessions` 换成 `MainViewModel.VisibleSessions`
+（扁平、可筛选）。点「N 个待查看」进入筛选，此时列出来自**所有工作区**的未读行（按 `updatedAt` 倒序），
+再点「显示全部」恢复当前工作区视图。跨工作区是实测后改的结论，理由见 §12.1。
 
-### 6.4 设置页
+### 6.4 不做设置开关（产品决定，2026-12-01）
 
-`SettingsViewModel` 新增两个偏好（写进 `settings.json`，注意 `_isRestoring` 保护，见
-`ViewModels/SettingsViewModel.cs:43-50`）：
+列表页轮询与完成通知**默认开启，不提供设置项**。理由：
 
-- `AutoRefreshSessionList`（默认 **开**）：列表页轻轮询；
-- `NotifyOnBackgroundFinish`（默认 **关**）：背景会话完成时发通知（§7.2）。
+- 状态提示的价值全在"不用管它也知道发生了什么"，一个默认关闭的开关等于没做；
+- 代价是有界的：轮询只在「已连接 + 列表页 + 前台」时跑，一次紧凑列表约 7 KB（网关 gzip 后
+  单次实测 7,110 B，见 `docs/traffic.md:60-61`），离开列表页/进聊天/退后台立即停表；
+- 通知沿用既有可见性规则（正在看的会话不发），不会比现在的审批/提问通知更吵。
+
+因此 `SettingsViewModel` 不新增字段，`settings.json` 结构不变（见 §12 的 P1.5 状态）。
 
 ## 7. 通知
 
-### 7.1 修掉现有缺陷（P1，必做）
+### 7.1 完成通知带 sessionId（已在 P1 之前修好）
 
-`AndroidNotificationBridge.NotifyTurnFinished(title, body)` 丢了 `sessionId`
-（`AndroidNotificationBridge.cs:25-26`），后果：
+`AndroidNotificationBridge.NotifyTurnFinished(title, body, sessionId)` 现在把 `sessionId` 透传给
+`AndroidNotifications.NotificationIdFor` 与 `CreateOpenAppIntent`，所以：
+完成通知按会话各自成条（不再互相覆盖），点按直达该会话。
+`SessionViewModel` 的 `turn/end` 分支同时补上了**失败**分支的通知（此前 error 分支提前 `return`，
+失败永远收不到提醒）。
 
-1. `AndroidNotifications.NotificationIdFor(kind, null)` → 所有完成通知共用一个 id，互相覆盖；
-2. `CreateOpenAppIntent(..., sessionId: null)` → 点通知只打开 App，不能直达会话。
+### 7.2 背景会话完成通知（P1 已实现，规则与草案略不同）
 
-改法：`INotificationBridge.NotifyTurnFinished(string title, string body, string? sessionId)`，
-`PlatformIntegration.NotifyTurnFinished` 透传（`Services/PlatformIntegration.cs:184-192`），
-`SessionViewModel` 调用处补 `SessionId`（`SessionViewModel.cs:4222-4226`）。
+静默刷新时，若 `record.LastSeenRunning && !summary.Running` 且判定为 `Finished/Failed`，且该会话
+**不在屏幕上**（`Page != Chat || CurrentSession?.SessionId != id`）→ 发一条通知，标题=会话标题，
+正文=`本轮已完成，点按查看结果。`（失败时改为「本轮以错误结束」）。
 
-### 7.2 背景会话完成通知（P1.5，默认关）
+- 去重：`LastSeenRunning` 在刷新时即被写成 false，同一轮只发一次；
+- 只对「本机见过在跑」的会话发（`LastSeenRunning` 曾是 true），桌面自己跑的不会刷屏；
+- 与审批/提问通知同一套可见性规则（`PlatformIntegration.NotifyTurnFinished` 已有前台+可见抑制）；
+- 通知权限未授予时静默失败（`AndroidNotificationBridge` 已 try/catch）。
 
-静默刷新时，若 `record.LastSeenRunning && !summary.Running` 且判定为 `Finished/Failed`，且 App 不在前台
-（`PlatformIntegration.IsAppForeground`）→ 发一条 `完成` 通知，标题=会话标题，正文=`本轮已完成，点按查看结果`。
-
-- 去重：`LastSeenRunning` 置 false + `LastTurnEndAt` 参与判定，同一轮只发一次；
-- 只对「本机见过在跑」的会话发（`LastSeenRunning` 曾是 true），避免桌面端自己跑的会话把手机通知刷屏；
-- 通知权限未授予时静默失败（现有 `AndroidNotificationBridge` 已 try/catch）。
+> 与草案的差异：没有做「只在 App 不在前台才发」。没有后台轮询时那样等于永不触发；照现状
+> （App 在前台、但正在看别的会话）发，才是「多个会话并行」场景下有用的提醒。
 
 ### 7.3 点通知 = 已读
 
@@ -284,15 +287,15 @@ public static SessionAttentionState Evaluate(
 
 | 文件 | 改动 | 量级 |
 |---|---|---|
-| `app/src/DshRemote.App/ViewModels/SessionAttention.cs`（新增） | 枚举 + `SessionAttentionRecord` + `Evaluate` 纯函数 | ~120 行 |
+| `app/src/DshRemote.App/Services/SessionAttention.cs`（新增） | 枚举 + `SessionAttentionRecord` + `Evaluate`/`Observe`/`NoteTurnEnd`/`MarkRead` 纯函数 | ~180 行 |
 | `app/src/DshRemote.App/Services/SessionAttentionStore.cs`（新增） | 读写 `attention.<key>.json.gz`、GC、原子写（复用 cache 工具） | ~150 行 |
 | `app/src/DshRemote.App/ViewModels/SessionListViewModel.cs` | `Summary` 可变 + `Update()`；新增 `State`/`StateText`/`HasStateBadge`/`IsUnread`/`AccentBrushKey` | ~60 行 |
 | `app/src/DshRemote.App/ViewModels/WorkspaceGroupViewModel.cs` | `RunningCount`/`UnreadCount`/`HasUnreadSessions`；`RefreshCounters` 带新属性 | ~30 行 |
-| `app/src/DshRemote.App/ViewModels/MainViewModel.cs` | 合并 attention（`ApplySessionData` + 新 `ApplySessionDataQuiet`）、`MarkRead`、轮询定时器、前台恢复刷新、`SessionsSummary` 文案、`TurnEnded` 订阅、筛选命令 | ~250 行 |
+| `app/src/DshRemote.App/ViewModels/MainViewModel.cs` | `ApplyAttention`/`MarkSessionRead`/`RefreshAttentionStates`、形状签名 + 原地合并（`BuildShapeSignature`）、30 s 轮询、前台恢复刷新、跨工作区未读筛选与计数、`TurnEnded` 订阅 | ~300 行 |
 | `app/src/DshRemote.App/ViewModels/SessionViewModel.cs` | 新增 `TurnEnded` 事件（带 `turn/time/reasonKind/seq`），`turn/end` 分支触发；`NotifyTurnFinished` 补 sessionId | ~40 行 |
-| `app/src/DshRemote.App/Views/SessionsView.axaml` | 行内状态条 + 徽标绑定、列表头「待查看」入口、选择器未读角标 | ~50 行 |
+| `app/src/DshRemote.App/Views/SessionsView.axaml` | 行内四通道（左轨/徽标/时间点/字重）、列表头「待查看」入口、选择器未读药丸、空筛选提示 | ~90 行 |
 | `app/src/DshRemote.App/Theme/AppStyles.axaml` | `Border.state-bar.*` / `Border.unread-dot` 样式（沿用 `running-dot` 写法，`AppStyles.axaml:174-183`） | ~30 行 |
-| `app/src/DshRemote.App/Platform/NotificationBridge.cs` + Android 实现 | `NotifyTurnFinished` 增加 `sessionId` 参数 | ~15 行 |
+| `app/src/DshRemote.App/Platform/NotificationBridge.cs` + Android 实现 | `NotifyTurnFinished` 带 `sessionId`（此前已修）；本轮补的是 `turn/end` 失败分支的通知 | 0 行（已具备） |
 | `app/tests/DshRemote.App.Tests/SessionAttentionTests.cs`（新增） | 判定/基线/去重/时钟无关/GC（纯逻辑） | ~200 行 |
 | `app/tests/DshRemote.App.Tests/SessionStateProjectionTests.cs`（新增） | 走 `DemoDshClient` 的整链投影：行状态/计数/`MarkRead` 后回到 `Idle` | ~150 行 |
 | `app/tests/DshRemote.App.Tests/WorkspaceRunningIndicatorTests.cs` | 回归：`HasRunningSessions` 语义不变（新增 `UnreadCount` 不改旧断言） | 改动 0 行，跑通即可 |
@@ -312,7 +315,7 @@ public static SessionAttentionState Evaluate(
 | 会话被删除 | 记录 GC | 列表里不存在的 id 清理 |
 | 断网 / 离线启动 | 用缓存列表 + 缓存状态渲染，显示「离线副本」 | 已有 `IsShowingCachedSessions` |
 | 同一毫秒重复刷新 | 不变未读 | 严格 `>` |
-| 轮询与流量 | 30 s × 7.1 KB ≈ 14 KB/min，仅列表页前台 | `docs/traffic.md:60-61`；可在设置关掉 |
+| 轮询与流量 | 30 s × 7.1 KB ≈ 14 KB/min，仅列表页前台 | `docs/traffic.md:60-61`；固定开启，无设置项（§6.4） |
 
 ## 10. 备选方案与取舍
 
@@ -371,9 +374,9 @@ P2 的 relay 扩展点（已具备条件）：
 | 点该行打开 → 返回列表 | 紫点消失，`待查看` 计数 -1；重启 App 后仍为已读 |
 | 另 1 个会话以错误结束，手机当时在聊天页 | 回列表后该行红点 + `失败` |
 | 在聊天页看 A 会话时 A 跑完 | A 不产生未读（turn/end 时正在看即已读） |
-| App 退到后台，B 会话跑完（开启 `NotifyOnBackgroundFinish`） | 收到一条完成通知；点按直达 B 且 B 变已读；通知不覆盖其他会话的通知 |
+| 正在看 A 会话时 B 会话跑完 | 收到一条完成通知；点按直达 B 且 B 变已读；通知不覆盖其他会话的通知 |
 | 关闭网络 → 冷启动 | 用缓存列表 + 缓存状态渲染，标记「离线副本」，不误报未读 |
-| 关闭 `AutoRefreshSessionList` | 列表不再自动变状态，仅手动刷新/回列表时更新 |
+| 停在列表页不动 30 s | 自动刷新；滚动位置与工作区选择器不跳 |
 
 ### 11.3 回归
 
@@ -388,9 +391,28 @@ pwsh -File scripts/build-apk.ps1 -Install        # 装到模拟器/真机手测
 
 ## 12. 里程碑
 
-| 阶段 | 内容 | 出口 |
-|---|---|---|
-| **P1（MVP）** | 状态模型 + 水位持久化 + 行徽标/状态条 + 列表头计数 + 手动/回列表/前台恢复刷新 + `NotifyTurnFinished` 带 sessionId | §11.1 全绿 + §11.2 前 5 行手测通过 |
-| **P1.5** | 列表页轻轮询 + 静默合并 + 未读置顶开关 + 背景完成通知 | 轮询 30 min 无滚动跳动/无内存增长；通知去重 |
-| **P2** | relay `?since=` 增量 + `lastTurnEnd*` 字段 → 背景会话也能区分「失败」 | relay 单测 + 旧 relay 回退路径 |
-| **P3（可选）** | 跨端已读（relay 侧持久化水位，桌面 GUI 也认） | 需与 DSH 上游协商，暂不做 |
+| 阶段 | 内容 | 出口 | 状态 |
+|---|---|---|---|
+| **P1（MVP）** | 状态模型 + 水位持久化 + 行四通道 + 列表头计数 + 跨工作区「只看待查看」+ 手动/回列表/前台恢复刷新 | §11.1 全绿 + §11.2 手测 | ✅ 已实现（2026-12-01） |
+| **P1.5** | 列表页 30 s 轻轮询 + 形状签名原地合并 + 完成通知（均固定开启，无开关） | 轮询无滚动跳动；通知去重 | ✅ 已实现（2026-12-01） |
+| **P2** | relay `?since=` 增量 + `lastTurnEnd*` 字段 → 未打开的会话也能区分「失败」 | relay 单测 + 旧 relay 回退路径 | 待做 |
+| **P3（可选）** | 跨端已读（relay 侧持久化水位，桌面 GUI 也认） | 需与 DSH 上游协商 | 暂不做 |
+
+### 12.1 实现落点（2026-12-01）
+
+| 关注点 | 文件 |
+|---|---|
+| 状态机与已读水位 | `app/src/DshRemote.App/Services/SessionAttention.cs` |
+| 持久化 | `app/src/DshRemote.App/Services/SessionAttentionStore.cs`（`cache/attention.<desktopKey>.json.gz`） |
+| 行投影 | `app/src/DshRemote.App/ViewModels/SessionListViewModel.cs`（`State`/`IsUnread`/`StateBadge*`/`TitleFontWeight`/`AutomationName`） |
+| 编排 | `app/src/DshRemote.App/ViewModels/MainViewModel.cs`（`ApplyAttention`/`MarkSessionRead`/`RefreshAttentionStates`/`BuildShapeSignature`/`UpdateListPolling`） |
+| 回合结束信号 | `app/src/DshRemote.App/ViewModels/SessionViewModel.cs`（`TurnEnded` 事件 + 失败分支通知） |
+| 视图与样式 | `Views/SessionsView.axaml` + `Theme/AppStyles.axaml` |
+| 测试 | `app/tests/DshRemote.App.Tests/SessionAttentionTests.cs`（11 条纯逻辑）、`SessionStateProjectionTests.cs`（6 条整链） |
+
+两处与草案不同、已按实现更新：
+
+1. **「待查看」是跨工作区的**。原来按当前工作区过滤/计数，实测发现跑完的会话常常在别的工作区，
+   于是头部入口显示全局未读数、点击后列出**所有工作区**的未读行；选择器上的药丸仍按工作区显示。
+2. **轮询用形状签名做原地合并**（`BuildShapeSignature` 比对 id 顺序 + 工作区 + 归档集合）：
+   刷新时若行集合不变，只更新行内容，列表滚动位置与选择器不动；集合变了才整表重建。

@@ -43,8 +43,8 @@
 [CmdletBinding()]
 param(
   [string]$OutputDir,
-  [string]$KeystorePath,
-  [string]$Alias = 'dshremote',
+  [string]$KeystorePath = $env:DSHREMOTE_KEYSTORE_PATH,
+  [string]$Alias = $(if ($env:DSHREMOTE_KEY_ALIAS) { $env:DSHREMOTE_KEY_ALIAS } else { 'dshremote' }),
   [string]$StorePass = $env:DSHREMOTE_KEYSTORE_PASS,
   [string]$KeyPass = $env:DSHREMOTE_KEY_PASS,
   [string]$DisplayVersion,
@@ -63,14 +63,24 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'android-env.ps1')
 if (-not $OutputDir) { $OutputDir = Join-Path $repoRoot 'dist\apk' }
+# Release key location, in order: -KeystorePath > DSHREMOTE_KEYSTORE_PATH > the in-repo development key.
+# The real release key lives OUTSIDE the repository (D:\keys\dshremote-release.p12, see
+# D:\keys\dshremote-release-签名信息.md) and is wired in through the environment by
+# D:\keys\build-release-dshremote.ps1, exactly like the SmartBill release flow.
 if (-not $KeystorePath) { $KeystorePath = Join-Path $repoRoot 'app\keys\release.keystore' }
 
 $project = Join-Path $repoRoot 'app/src/DshRemote.App.Android/DshRemote.App.Android.csproj'
 if (-not (Test-Path -LiteralPath $project)) { throw "Android project not found: $project" }
 if (-not (Test-Path -LiteralPath $KeystorePath)) {
-  throw "Release keystore not found: $KeystorePath. Run `pwsh -File scripts/gen-signing-key.ps1` first."
+  throw ("Release keystore not found: $KeystorePath.`n" +
+         "Set DSHREMOTE_KEYSTORE_PATH to the real release key (D:\keys\dshremote-release.p12) or run " +
+         "`pwsh -File scripts/gen-signing-key.ps1` for a development key.`n" +
+         "Standard release: pwsh -File D:\keys\build-release-dshremote.ps1")
 }
-if (-not $StorePass) { throw 'Missing store password: pass -StorePass or set DSHREMOTE_KEYSTORE_PASS.' }
+if (-not $StorePass) {
+  throw ("Missing store password: pass -StorePass, set DSHREMOTE_KEYSTORE_PASS, or use the standard " +
+         "release script (D:\keys\build-release-dshremote.ps1), which sets it.")
+}
 if (-not $KeyPass) { $KeyPass = $StorePass }
 
 $toolchain = Resolve-AndroidToolchain -AndroidSdkDirectory $AndroidSdkDirectory -JavaSdkDirectory $JavaSdkDirectory

@@ -460,6 +460,13 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
     /// </summary>
     public event EventHandler? FollowAbandoned;
 
+    /// <summary>
+    /// Raised when a live (not replayed) turn finishes, with the host's own timestamp and outcome. The
+    /// shell uses it to mark the session read and to remember that the last turn failed, so the session
+    /// list can say "失败" without the user having to open the transcript.
+    /// </summary>
+    public event EventHandler<SessionTurnEndedEventArgs>? TurnEnded;
+
     /// <summary>True once this chat stopped trying to reconnect its live subscription.</summary>
     public bool IsFollowAbandoned => _followGaveUp;
 
@@ -4242,6 +4249,22 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
                 }
 
                 var (reasonKind, errorMessage, errorCode) = ReadTurnReason(record);
+                if (trackRuntime)
+                {
+                    // The shell records the outcome (and the host's turn-end time) for the session list;
+                    // a failed turn notifies exactly like a successful one, it just says so.
+                    TurnEnded?.Invoke(
+                        this,
+                        new SessionTurnEndedEventArgs(SessionId, record.Time, reasonKind, turn, record.Seq));
+                    Services.PlatformIntegration.NotifyTurnFinished(
+                        Title,
+                        string.Equals(reasonKind, "error", StringComparison.OrdinalIgnoreCase)
+                            ? "本轮以错误结束，点按查看。"
+                            : "本轮运行已结束，点按查看结果。",
+                        SessionId,
+                        Hub.ActiveSessionId == SessionId);
+                }
+
                 if (string.Equals(reasonKind, "error", StringComparison.OrdinalIgnoreCase))
                 {                    var detail = string.IsNullOrWhiteSpace(errorMessage) ? "本轮以错误结束" : errorMessage!;
                     var text = "⚠ 本轮失败: " + Truncate(detail, 300);
@@ -4265,15 +4288,6 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
                 endRow.Turn = turn;
                 endRow.IsTurnBoundary = true;
                 add(endRow);
-                if (trackRuntime)
-                {
-                    Services.PlatformIntegration.NotifyTurnFinished(
-                        Title,
-                        "本轮运行已结束，点按查看结果。",
-                        SessionId,
-                        Hub.ActiveSessionId == SessionId);
-                }
-
                 return;
             }
 
@@ -5539,4 +5553,32 @@ internal static class ChatMessageViewModelExtensions
         message.Seq = seq;
         return message;
     }
+}
+
+/// <summary>
+/// Payload of <see cref="SessionViewModel.TurnEnded"/>. <see cref="ServerTime"/> is the host's own clock
+/// (epoch ms) so it stays comparable with <c>SessionSummary.UpdatedAt</c>; phone time must not be used here.
+/// </summary>
+public sealed class SessionTurnEndedEventArgs : EventArgs
+{
+    public SessionTurnEndedEventArgs(string sessionId, long serverTime, string? reasonKind, int turn, long seq)
+    {
+        SessionId = sessionId;
+        ServerTime = serverTime;
+        ReasonKind = reasonKind;
+        Turn = turn;
+        Seq = seq;
+    }
+
+    public string SessionId { get; }
+
+    /// <summary>Host timestamp of the <c>turn/end</c> event (epoch ms).</summary>
+    public long ServerTime { get; }
+
+    /// <summary><c>reason.kind</c>: "completed", "error", …; null when the host omitted it.</summary>
+    public string? ReasonKind { get; }
+
+    public int Turn { get; }
+
+    public long Seq { get; }
 }

@@ -18,11 +18,26 @@ pwsh -File scripts/relay-smoke.ps1 -IncludeWs
 
 ## 1. 发布 App（APK）
 
+**标准命令（推荐，签名密钥来自 `D:\keys`，不进仓库）：**
+
 ```powershell
+pwsh -File D:\keys\build-release-dshremote.ps1 -DisplayVersion <x.y.z> -VersionCode <n> -Publish
+```
+
+它做三件事：清理 `obj/bin` 后干净重建（增量构建会产出安装即崩的坏包）→ 用 `apksigner` 校验
+证书 DN 与 SHA-256 指纹（`CN=DSH Remote`，指纹见 `D:\keys\dshremote-release-签名信息.md`）→
+调用 `scripts/sync-apk.ps1` 上传并回读 sha256。
+
+等价的手工路径（在普通终端里、自行设置环境变量）：
+
+```powershell
+$env:DSHREMOTE_KEYSTORE_PATH = 'D:\keys\dshremote-release.p12'
+$env:DSHREMOTE_KEY_ALIAS     = 'dshremote'
+$env:DSHREMOTE_KEYSTORE_PASS = '<password from D:\keys\dshremote-release-签名信息.md>'
 pwsh -File scripts/release-apk.ps1 -DisplayVersion <x.y.z> -VersionCode <n>
 ```
 
-该脚本等价于：
+`scripts/release-apk.ps1` 等价于：
 
 1. `build-release-apk.ps1`：publish 签名 APK（arm64、SdkOnly）→ `dist/apk/`；
 2. `sync-apk.ps1`：上传 VPS 资源中心 `dsh-remote`（默认保留最近 3 个版本）；
@@ -71,4 +86,6 @@ pwsh -File scripts/install-relay-bundle.ps1 -ForceReinstall
 - 不把 `dist/apk` 里的旧包手工挑一个上传而不递增 versionCode；
 - 不上传未签名的 Debug APK 到 `dsh-remote`；
 - 不跳过 `sync-apk.ps1` 的回读 sha256 校验；
-- 不把 `app/keys/`、`local-password.txt` 或上传令牌写入仓库。
+- 不把签名密钥、`local-password.txt` 或上传令牌写入仓库（正式密钥在 `D:\keys`，见
+  `D:\keys\dshremote-release-签名信息.md`）；
+- 不重新生成 release keystore：换 key 会让所有已安装手机报 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`。

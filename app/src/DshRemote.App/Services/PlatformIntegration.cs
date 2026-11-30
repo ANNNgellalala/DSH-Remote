@@ -37,6 +37,13 @@ public static class PlatformIntegration
         }
     }
 
+    /// <summary>
+    /// "The user can see this app right now". Desktop heads never publish a foreground flag (their window
+    /// may simply be behind another one), so the absence of a background state counts as visible there.
+    /// Background work that costs network or battery must gate on this, not on <see cref="IsAppForeground"/>.
+    /// </summary>
+    public static bool IsAppVisible => !PlatformServices.IsAndroid || IsAppForeground;
+
     /// <summary>Safe-area padding reported by the platform (zero when the head does not expose it).</summary>
     public static Thickness SafeAreaPadding
     {

@@ -17,7 +17,7 @@ Copy-Item config/dshremote.settings.example.json config/dshremote.settings.json
 
 文档中的地址均为占位示例：`203.0.113.10`（公网）、`192.0.2.10`（LAN）、`TestDevice`（手机）、`DESKTOP-EXAMPLE`（桌面名）。替换成你自己的值后再执行命令。
 
-以下内容不随仓库发布，仅保留在本机：`app/keys/`（签名密钥与密码）、`relay/certs/`（TLS 私钥）、`dist/`（APK 产物）、`docs/evidence/`（真机截图与运行日志，含真实会话内容）、`scripts/_extract*/`（从 DSH 安装包提取的闭源文件）、`OPPOSign/`（第三方签名工具）以及本机的 `NuGet.config`。因此 README 中指向 `docs/evidence/` 的链接在公开仓库里会失效，属于预期行为。
+以下内容不随仓库发布，仅保留在本机：`D:\keys\`（正式签名密钥与密码，仓库外）、`app/keys/`（开发用签名）、`relay/certs/`（TLS 私钥）、`dist/`（APK 产物）、`docs/evidence/`（真机截图与运行日志，含真实会话内容）、`scripts/_extract*/`（从 DSH 安装包提取的闭源文件）、`OPPOSign/`（第三方签名工具）以及本机的 `NuGet.config`。因此 README 中指向 `docs/evidence/` 的链接在公开仓库里会失效，属于预期行为。
 
 ## 当前状态
 
@@ -160,15 +160,22 @@ curl.exe -k https://192.0.2.10:8443/__relay/health
 > sha256 回读校验」。只本地构建、不上传的包仅用于调试/模拟器，不得当作发布包。
 
 ```powershell
-# 一次性生成签名密钥（app/keys/release.keystore，git 忽略；密码存入密码管理器/CI secret）
-pwsh -File scripts/gen-signing-key.ps1
-$env:DSHREMOTE_KEYSTORE_PASS = '<password>'   # 或放在 app/keys/local-password.txt（git 忽略）
-
-# 标准发布：构建 + 上传资源中心 dsh-remote + 校验回读 sha256
-pwsh -File scripts/release-apk.ps1 -DisplayVersion 1.8.5 -VersionCode 45
-# → dist/apk/dshremote-1.8.5-45-arm64-release.apk
-# → https://203.0.113.10:9443/__gateway/resources/dsh-remote/dshremote-1.8.5-45-arm64-release.apk
+# 标准发布（强制）：干净重建 → apksigner 校验证书 → 上传资源中心 dsh-remote → 回读 sha256
+pwsh -File D:\keys\build-release-dshremote.ps1 -DisplayVersion 1.8.8 -VersionCode 48 -Publish
+# → dist/apk/dshremote-1.8.8-48-arm64-release.apk
+# → https://203.0.113.10:9443/__gateway/resources/dsh-remote/dshremote-1.8.8-48-arm64-release.apk
 ```
+
+- **签名密钥不在仓库里**：正式 keystore 是 `D:\keys\dshremote-release.p12`（PKCS12，别名 `dshremote`，
+  RSA 4096 / SHA384withRSA，`CN=DSH Remote`，有效期至 2054-04-18），口令与指纹见
+  `D:\keys\dshremote-release-签名信息.md`；由 `D:\keys\build-release-dshremote.ps1` 通过环境变量
+  （`DSHREMOTE_KEYSTORE_PATH` / `DSHREMOTE_KEY_ALIAS` / `DSHREMOTE_KEYSTORE_PASS`）接进仓库脚本，
+  与 SmartBill 的 `D:\keys\build-release.ps1` 是同一套做法。
+- **2026-12-01 换了新 key（1.8.8 起）**，签名指纹 `b6a3ed41…06880e4946` 是核对线上包的第一手证据。
+  因此 ≤1.8.7 与 ≥1.8.8 不能互相覆盖安装：旧包必须**先卸载**再装新包，代价是重新扫码配对
+  （配对/设置/草稿/缓存都会清掉）。细节见 `D:\keys\dshremote-release-签名信息.md` §8。
+  装上 1.8.8 之后永久使用这一把，**不要再换**。
+- `scripts/gen-signing-key.ps1` 仍保留，但只生成**开发用**签名（`app/keys/release.keystore`），不得用于发布。
 
 - `release-apk.ps1` 内部调用 [build-release-apk.ps1](scripts/build-release-apk.ps1)（签名/体积/apksigner 校验），
   再用 [sync-apk.ps1](scripts/sync-apk.ps1) 上传到 VPS 的 `dsh-remote` 分类（默认保留最近 3 个版本）。
@@ -217,7 +224,7 @@ pwsh -File scripts/e2e.ps1 -Release       # 改用签名 Release APK（-Apk <pat
 | `scripts/uninstall-relay.ps1` | 移除受管 patch 块/junction/可选插件目录与 pairing，热卸载 |
 | `scripts/e2e.ps1` | 全链路 E2E（relay → 单测 → Smoke → 可选 Android：默认 Debug APK、`-Serial` 指定设备、`-Release` 签名包、`-Apk` 复用） |
 | `scripts/run-tests.ps1` | 运行 Core/App 单测；`dotnet test` 的 testhost 在受限父进程环境无法启动时自动切换到进程内 runner（`-Filter`/`-Project`/`-PreferDotnetTest`，见 `docs/build-verification-vs2026.md`） |
-| `scripts/gen-signing-key.ps1` | keytool 生成 `app/keys/release.keystore`（PKCS12，git 忽略） |
+| `scripts/gen-signing-key.ps1` | keytool 生成**开发用**签名 `app/keys/release.keystore`；正式发布用 `D:\keys\build-release-dshremote.ps1` |
 | `scripts/release-apk.ps1` | **标准发布**：构建签名 Release APK → 上传 VPS `dsh-remote` → 校验回读 sha256（参数：`-DisplayVersion`/`-VersionCode`；`-NoPublish` 仅本地调试） |
 | `scripts/build-release-apk.ps1` | 签名 Release APK（`-p:` 属性，不改 csproj）+ 体积/签名校验；`-Publish` 可顺手上传 |
 | `scripts/oppo-sign.ps1` | 用 OPPO 官方 **APK Signature Info**（`OPPOSign/`）的输出逻辑生成 APK 签名报告（V1/V2/V3 证书、MD5/SHA-1/SHA-256、OPPO Sign 值）；默认取 `dist/apk` 最新 release APK，`-OutFile` 落盘 |
@@ -249,7 +256,7 @@ app/                    DshRemote.sln
   src/DshRemote.App.Android   Android 头（前台服务/通知/Keystore）
   tests/DshRemote.Core.Tests  单元测试
   tools/DshRemote.Smoke       协议 E2E 冒烟工具（--loopback / --dev / --prompt / --watch）
-app/keys/               本地 release 签名密钥（git 忽略）
+app/keys/               开发用签名密钥（git 忽略；正式 key 在 D:\keys）
 OPPOSign/               用户提供的 OPPO 官方 **APK Signature Info**（OPPOSign v1.1.0，签名信息查看/校验；非签名器）
 build/oppo-sign/        OppoSignReport.java：复用 OPPOSign jar 的类、无窗口重放同一签名报告（供 scripts/oppo-sign.ps1）
 build/link-probe/       Arc/PuraMarkdown 链接/块布局/分帧渲染探针（见 v1.7.0）
@@ -942,6 +949,38 @@ pwsh -File scripts/upload-resource.ps1 -List
 - **验证**：Core 单测 **191/191**、App 单测 **117/117**（新增 `InteractionScopeTests` 11 条）；Desktop / Android（含 XAML 编译）构建 0 warning 0 error；桌面 demo `--demo-chat-approval` 无 binding 错误。未做真机双会话视觉验收，发布前按设计文档 §11.2 手测。
 - 设计、逐文件改动与验收清单：[docs/interaction-session-scope.md](docs/interaction-session-scope.md)。
 
+## 2026-12-01 v1.8.8：会话状态（完成未读）+ 换成全新正式签名密钥
+
+此前手机端只区分「运行中」：几个并行会话跑完后，行就退回和历史会话一样的样子，只能靠回忆去找。
+现在列表区分五种状态，且**不加行高、不占标题宽度**：
+
+- **四个视觉通道**：左轨 3×26dp（落在原 14dp 内边距里，标题起点仍是 x=14）、徽标槽（运行中/待审批/失败，完成未读不占）、
+  时间（未读时前置圆点 + 状态色 + 加粗）、标题字重（未读 SemiBold）。符号与文字冗余，色盲/灰度屏也能分辨。
+- **已读水位**：宿主没有"已读"概念，手机用服务端 `updatedAt` 作水位（不用手机时钟），首见会话基线为已读，
+  记录落在 `cache/attention.<desktopKey>.json.gz`，重启后保留；「失败」来自本机见证过的 `turn/end reason.kind=error`。
+- **看得见的时机**：回列表、前台恢复、**列表页 30 s 轮询**（固定开启，无设置项）；轮询用形状签名判断行集合，
+  没变就原地更新，滚动位置与工作区选择器不跳。
+- **入口**：列表头 `N 个待查看 ›`（**跨工作区**计数，点击列出所有工作区的未读行）+ 工作区选择器未读药丸。
+- 顺带修掉 `turn/end` 失败分支提前 `return` 导致失败从不通知的问题（现在成功/失败都会提醒，文案区分）。
+
+**签名（重要，需要用户操作）**：正式 keystore 迁到仓库外 `D:\keys\dshremote-release.p12`，并**换了一把全新的 key**
+（PKCS12、别名 `dshremote`、RSA 4096 / SHA384withRSA、`CN=DSH Remote`、有效期至 2054-04-18，
+SHA-256 `b6a3ed41…06880e4946`）。口令/指纹/备份要求/迁移步骤见 `D:\keys\dshremote-release-签名信息.md`；
+`D:\keys\build-release-dshremote.ps1` 一条命令完成「干净重建 → apksigner 校验证书 → 上传网关 → 回读 sha256」，
+与 SmartBill 的 `D:\keys\build-release.ps1` 同一套做法。
+
+- ⚠️ 换 key 后 **≤1.8.7 与 ≥1.8.8 不能互相覆盖安装**：手机上要先卸载旧版、再装新包，然后重新扫码配对
+  （配对信息/设置/草稿/缓存会随卸载丢失）。旧 key 已归档在 `D:\keys\archive\`，网关上的 1.8.6 仅作历史存档。
+- 同时删除网关上的 1.8.7（旧 key、代码与 1.8.8 相同），避免误装后无法升级。
+
+- **发布**：`dist/apk/dshremote-1.8.8-48-arm64-release.apk`（36,600,416 B，34.90 MiB，
+  sha256 `b1c359677d448664e66b3b97cf494c0bcb45f6a69bb3080649f92c39ba623520`，证书 `CN=DSH Remote` / `b6a3ed41…`）；
+  直链 <https://remotedsh.duckdns.org:9443/__gateway/resources/dsh-remote/dshremote-1.8.8-48-arm64-release.apk>；
+  网关保留 1.8.8 / 1.8.6。
+- **验证**：Core **191/191**、App **134/134**（新增 `SessionAttentionTests` 11 条、`SessionStateProjectionTests` 6 条）；
+  Desktop / Android 构建 0 warning 0 error；上传 HTTP 201，网关回读 sha256 与本地一致；
+  桌面 `--demo` 实拍四种状态截图见 [docs/design/session-states](docs/design/session-states)。
+- 设计与实现：[docs/session-states.md](docs/session-states.md)、[docs/session-states-ui.md](docs/session-states-ui.md)。
 ## 许可证
 
 [MIT](LICENSE) © 2026 Feng

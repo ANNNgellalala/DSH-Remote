@@ -188,6 +188,7 @@ DSHRemote            12 ●  ●2        ← 绿点=有运行，紫药丸=2 条�
 | 对比度 | 取色计算 | 全部 ≥ 4.5:1 |
 | 大字体 | 系统字体 200% | 无重叠、无裁切 |
 | 选择器 | 有运行 + 有未读 | 绿点与紫药丸并排，计数不被换行 |
+| 失败行配色一致 | 截图取色 | 时间点与时间同为 `ArcDanger` |
 
 对应自动化：`app/tests/DshRemote.App.Tests/SessionStateProjectionTests.cs` 断言 VM 侧的 `IsUnread`/`StateBadgeText`/`UnreadCount`；
 像素断言沿用 `docs/evidence/v129-*` 那套截图采样脚本（`_scratch/` 里已有先例）。
@@ -199,5 +200,55 @@ DSHRemote            12 ●  ●2        ← 绿点=有运行，紫药丸=2 条�
 3. 选择器药丸 + 列表头计数。
 4. 截图对比 `docs/design/session-states/before-after.png` 验收。
 
-> 草图由 `_scratch/ui-mock/mock.py` 生成，颜色直接取自 Arc 调色板（OKLCH → sRGB），不是手调的近似色；
-> 改完真实 UI 后可以用同一份数据重渲染做像素对照。
+> 草图由 [`docs/design/session-states/mock.py`](design/session-states/mock.py) 生成，颜色直接取自 Arc 调色板
+> （OKLCH → sRGB），不是手调的近似色；改完真实 UI 后可以用同一份数据重渲染做像素对照。
+> 真实截图由 [`scripts/capture-ui-screenshot.ps1`](../scripts/capture-ui-screenshot.ps1) 抓取（状态树隔离到
+> scratch 目录，`-ResetState` 得到冷启动画面）。
+
+## 11. 已实现 · 真机界面截图（2026-12-01）
+
+下面是**真实运行结果**（桌面头 `--demo`，1024×800 窗口，非草图），用来对照第 1 节的 before/after：
+
+| 运行中 | 失败未读 |
+|---|---|
+| ![运行中](design/session-states/app-running.png) | ![失败](design/session-states/app-failed.png) |
+
+| 完成未读（徽标槽空着） | 「只看待查看」跨工作区 |
+|---|---|
+| ![完成](design/session-states/app-finished.png) | ![筛选](design/session-states/app-filter.png) |
+
+对照要点：
+
+- **运行中**：绿轨 + `● 运行中`，与改动前完全一致（徽标槽本来就属于它）。
+- **失败未读**：红轨 + `● 失败` + 红点红字时间；标题 SemiBold。
+- **完成未读**：紫轨 + 加粗标题 + 紫点紫字时间，**徽标槽空着** —— 标题没有被挤窄。
+- **筛选**：头部 `3 个待查看 · 全部工作区` + `显示全部`，行来自三个不同工作区。
+
+### 11.1 与设计稿的两处偏差（已按实测修正）
+
+1. **「待查看」改成跨工作区**。原方案的计数/筛选只作用于当前工作区；实测发现跑完的会话常在别的
+   工作区（截图里 3 条分布在 3 个工作区），按工作区过滤会让人以为"没有未读"。现在：
+   头部入口 = 全局未读数，点击后列出**所有工作区**的未读行（按 `updatedAt` 倒序）；
+   工作区选择器上的药丸仍只表示该工作区自己的未读数。
+2. **完成未读的圆点颜色跟随状态**。失败行的时间点是红的（`Border.unread-dot.failed`），
+   否则会出现"紫点 + 红字"的混色。
+
+### 11.2 实测到的实现细节
+
+- `ArcSwipeActions Padding="6,14,14,14"` + `Grid ColumnDefinitions="3,5,*,Auto"`：
+  左轨落在原来 14dp 内边距里，**标题起点仍是 x=14**。
+- `FontWeight` 直接绑定 VM 的 `TitleFontWeight`（`Medium`/`SemiBold`），不用样式类覆盖，
+  避免与 `.arc-body` 的样式优先级纠缠。
+- 时间点与时间是同一个横向 `StackPanel`（`Spacing=5`），模型名在它左边（`Spacing=6`）——
+  窄屏隐藏模型名（`.narrow`）时，时间点仍然贴着时间。
+- 行按钮带 `AutomationProperties.Name="{Binding AutomationName}"`，读屏输出
+  「标题，完成未读，3 分钟前」。
+
+### 11.3 列表页轮询
+
+`MainViewModel.UpdateListPolling()`：仅在「已连接 + 列表页 + 前台」时每 30 s 刷新一次，
+用 `BuildShapeSignature` 判断行集合是否变化——没变就**原地更新**（滚动位置与选择器不动），
+变了才整表重建。离开列表页/进聊天/退后台立即停表。
+
+**固定开启，不提供设置开关**（产品决定）：状态提示的价值就在于"不用管它也知道"，默认关闭等于没做；
+代价有界——只在列表页前台跑，一次紧凑列表约 7 KB（网关 gzip 后），切页即停。
