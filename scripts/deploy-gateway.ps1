@@ -72,7 +72,12 @@ param(
   [string]$KeyFile = '',
   [string]$PublicHost = '',
   [int]$PublicPort = 0,
-  [string]$BindHost = '0.0.0.0',
+  # Dual-stack by default: the public hostname may publish an AAAA record (DuckDNS
+  # does), and a 0.0.0.0-only listen answers IPv4 but silently times out on IPv6 -
+  # which breaks any client that resolves-and-connects without Happy Eyeballs
+  # (plain tls.connect, some mobile stacks) while curl still looks fine.
+  # On Linux Node binds '::' with IPV6_V6ONLY=0, so IPv4 keeps working too.
+  [string]$BindHost = '::',
   [string]$RemoteRoot = '/opt/dsh-remote',
   [string]$CertDir = '/etc/dsh-remote/tls',
   [string]$EnvFile = '/etc/dsh-remote/gateway.env',

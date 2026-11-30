@@ -571,3 +571,62 @@ pruned=1），线上 dsh-remote 变为 `[1.6.1-33, 1.6.0-32, 1.5.2-31]`。完整
   `vps/resources.mjs` 并重新部署；文件名限 ASCII 白名单；
   页面首次渲染需为缺失 sha256 的大文件计算摘要（有缓存，随 mtime/size 失效）。
   资源相关端点与隧道/路由完全解耦，互不影响。
+
+## HTTPS 证书：Let's Encrypt + 免费域名（2026-11-30 实施的方案）
+
+默认部署用自签证书（`scripts/deploy-gateway.ps1` 生成，825 天），手机 App 按 SPKI 指纹
+pinning。如果希望浏览器/系统不再提示"不安全"，可以换成公信证书——不需要也不再生成自签。
+
+### 现有配置（remotedsh.duckdns.org）
+
+| 项 | 值 |
+|---|---|
+| 域名 | `remotedsh.duckdns.org`（DuckDNS 免费子域，A + AAAA 都指向本机） |
+| 证书 | Let's Encrypt，`CN=remotedsh.duckdns.org`，SAN 仅该域名，90 天 |
+| 签发方式 | `acme.sh` +HTTP-01 standalone（用 80 端口，不依赖 DNS API token） |
+| 存放 | `/etc/dsh-remote/tls/gateway-cert.pem`（fullchain）+ `gateway-key.pem` |
+| 续期 | cron `34 0,6,12,18 * * *` 跑 `acme.sh --cron`；`--install-cert` 已记录 reloadcmd = `systemctl restart dsh-remote-gateway` |
+| SPKI | `7c1a8cf0cd79792a03dc1129086acc9a17dc47cb0808192bdd4f7e964c6057dc` |
+
+`gateway.env` 里 `GATEWAY_PUBLIC_HOST=remotedsh.duckdns.org`，所以 `/__gateway/identity`
+的 `url` 是 `wss://remotedsh.duckdns.org:9443`。
+
+### 三个必须记住的点
+
+1. **`-RenewCert` 不要用**。它会让部署脚本重新生成自签证书并覆盖 LE 证书；LE 证书
+   存在时脚本会复用（`needCert = 证书不存在 || -RenewCert`），所以正常部署是安全的。
+   需要换域名/加 SAN 时，改 `config/dshremote.settings.json` 的 `deploy.publicHost` /
+   `deploy.extraSan` 后**用 acme.sh 重新签发**，不要用 `-RenewCert`。
+2. **换证书 = 所有手机必须重新配对**（App 是 SPKI pinning）。签发后需要
+   `pwsh -File scripts/show-pairing.ps1`，手机重扫二维码。
+3. **必须双栈监听**。DuckDNS 会发 AAAA 记录，而 `0.0.0.0` 只接受 IPv4：
+   `curl` 有 Happy Eyeballs 所以看起来正常，但 `tls.connect`／部分移动端会先连 IPv6
+   然后超时。`scripts/deploy-gateway.ps1` 的 `-BindHost` 默认已改为 `::`（Linux 下
+   Node 以 `IPV6_V6ONLY=0` 绑定，IPv4 同样可达）。
+
+### 从零重做的步骤（换机器/换域名时）
+
+```bash
+# VPS 上
+ufw allow 80/tcp
+apt-get install -y socat cron
+curl -sL https://get.acme.sh | sh
+/root/.acme.sh/acme.sh --set-default-ca --server letsencrypt   # 默认 CA 是 ZeroSSL，需要邮箱
+/root/.acme.sh/acme.sh --issue -d <域名> --standalone --keylength 2048 --server letsencrypt
+/root/.acme.sh/acme.sh --install-cert -d <域名> \
+  --key-file       /etc/dsh-remote/tls/gateway-key.pem \
+  --fullchain-file /etc/dsh-remote/tls/gateway-cert.pem \
+  --reloadcmd      "systemctl restart dsh-remote-gateway"
+chmod 600 /etc/dsh-remote/tls/gateway-key.pem
+```
+
+然后：`config/dshremote.settings.json` 的 `deploy.publicHost` 改成域名 →
+`pwsh -File scripts/deploy-gateway.ps1 -Restart` → 用 `POST /__relay/config`
+把 relay 的 `gateway.host` 与 `gateway.fingerprint`（新 SPKI）更新 → 手机重扫配对。
+
+验证（不要在本地 `-k`，要确认真的受信任）：
+
+```powershell
+curl.exe -sS -o NUL -w "%{http_code} verify=%{ssl_verify_result}`n" https://<域名>:9443/__gateway/identity
+pwsh -File scripts/relay-smoke.ps1 -Gateway -IncludeWs
+```
