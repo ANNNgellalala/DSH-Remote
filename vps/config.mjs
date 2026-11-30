@@ -76,6 +76,11 @@ export function loadConfig (pkgRoot) {
   // Category resource centre: <RESOURCE_DIR>/<id> (dsh-remote, smartbill, relay,
   // docs). APK_DIR is kept only as a legacy download fallback / rollback path.
   const resourceDir = envString('RESOURCE_DIR', path.join(remoteRoot, 'resources'))
+  // Optional display-text overrides for the resource categories (title /
+  // description only). Hot-reloaded on change, so rewording the download page
+  // needs no restart; a missing or broken file falls back to the built-in
+  // strings in resources.mjs.
+  const categoryLabelsFile = envString('CATEGORY_LABELS_FILE', '/etc/dsh-remote/categories.json')
   // Upload/delete bearer token. Empty -> upload endpoints answer 404 (disabled).
   const uploadToken = envString('UPLOAD_TOKEN', '') || null
   const maxUploadBytes = envInt('MAX_UPLOAD_BYTES', 200 * 1024 * 1024)
@@ -98,6 +103,7 @@ export function loadConfig (pkgRoot) {
     keyFile,
     apkDir,
     resourceDir,
+    categoryLabelsFile,
     uploadToken,
     maxUploadBytes,
     registerSecret,

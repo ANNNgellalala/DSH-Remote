@@ -16,6 +16,7 @@
     "compress.mjs",
     "resources.mjs",
     "resources-http.mjs",
+    "category-labels.mjs",
     "README.zh.md"
   ],
   "engines": {
@@ -23,8 +24,8 @@
   },
   "scripts": {
     "start": "node gateway.mjs",
-    "check": "node --check gateway.mjs && node --check proto.mjs && node --check config.mjs && node --check identity.mjs && node --check downloads.mjs && node --check download-page.mjs && node --check compress.mjs && node --check resources.mjs && node --check resources-http.mjs",
-    "test": "node --test --test-isolation=none test/config.test.mjs test/resources.test.mjs test/download-page.test.mjs test/resources-http.test.mjs test/gzip.test.mjs test/tunnel-codec.test.mjs test/backpressure.test.mjs"
+    "check": "node --check gateway.mjs && node --check proto.mjs && node --check config.mjs && node --check identity.mjs && node --check downloads.mjs && node --check download-page.mjs && node --check compress.mjs && node --check resources.mjs && node --check resources-http.mjs && node --check category-labels.mjs",
+    "test": "node --test --test-isolation=none test/config.test.mjs test/resources.test.mjs test/category-labels.test.mjs test/download-page.test.mjs test/resources-http.test.mjs test/gzip.test.mjs test/tunnel-codec.test.mjs test/backpressure.test.mjs"
   },
   "keywords": [
     "dsh",

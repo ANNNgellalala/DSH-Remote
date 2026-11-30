@@ -37,7 +37,7 @@ token / cookie 把请求路由到不同桌面的 DSH relay 连接器，同时提
 | id | title | flavor | 默认目录 | 说明 |
 |---|---|---|---|---|
 | `dsh-remote` | `DSH Remote 客户端` | apk | `/opt/dsh-remote/resources/dsh-remote` | Release 签名 APK（arm64-v8a）。安装前请核对 sha256。 |
-| `smartbill` | `SmartBill（我的账单）客户端` | apk | `/opt/dsh-remote/resources/smartbill` | SmartBill 我的账单 APK（universal，debugsign 测试签名）。 |
+| `smartbill` | `SmartBill（我的账单）客户端` | apk | `/opt/dsh-remote/resources/smartbill` | SmartBill 我的账单 APK（universal，正式签名 CN=SmartBill）。 |
 | `relay` | `桌面 Relay 插件包` | file | `/opt/dsh-remote/resources/relay` | 桌面端 dsh-remote-relay 插件发布包（zip / tgz / tar）。 |
 | `docs` | `文档资料` | file | `/opt/dsh-remote/resources/docs` | 使用说明、部署文档、变更记录（pdf / md / txt / zip）。 |
 
@@ -53,6 +53,33 @@ token / cookie 把请求路由到不同桌面的 DSH relay 连接器，同时提
 - 文件名规则不变：`^[A-Za-z0-9][A-Za-z0-9._-]*$`，长度 1–160，不含 `..`、无路径分隔符；
   只服务分类目录内的**普通文件**（扫描时跳过符号链接，下载时再用 `realpath` 校验必须落在
   分类目录内）。目录缺失/为空时页面显示空态，不报错。
+
+### 分类文案外置（`CATEGORY_LABELS_FILE`，v0.5.0+）
+
+分类的 `title` / `description` 可以在服务器上单独改，**保存后下一次请求即生效，不用改代码、不用重启**。
+
+- 文件：`/etc/dsh-remote/categories.json`（可用 `CATEGORY_LABELS_FILE` 改路径）。
+- 格式（按 id 索引；只写想覆盖的字段，缺省用 `resources.mjs` 里的内置文案）：
+
+  ```json
+  {
+    "version": 1,
+    "categories": {
+      "smartbill": {
+        "title": "SmartBill（我的账单）客户端",
+        "description": "SmartBill 我的账单安卓客户端 APK（universal，正式签名 CN=SmartBill）。安装前请核对 sha256。"
+      }
+    }
+  }
+  ```
+
+- **只影响展示**：`id` / `flavor` / 目录 / 排序 / 保留策略 / 上传校验仍由代码决定，不在本文件里配。
+- **容错**：文件缺失 → 用内置文案（不告警）；JSON 写坏 → 继续用**上一次成功解析**的文案并记一条日志；
+  未知 id、空串、超长（title > 60 / description > 300）、含控制字符的字段 → 该项忽略、其余照常。
+- **热加载**：按 `mtime + size` 判断是否需要重新解析；编辑请用原子写法（写临时文件再 `mv`），
+  避免读到半截内容。
+- 相关代码：`category-labels.mjs`（解析/缓存/合并）、`resources.mjs#scanCategories`（唯一接入点，
+  下载页 / JSON 索引 / `identity` 都从这里取文案）。测试见 `test/category-labels.test.mjs`。
 
 ### 版本保留策略（`keepVersions`）
 
@@ -105,6 +132,7 @@ pwsh -File scripts/upload-resource.ps1 -Delete -Id docs -Name gateway-readme.md
 | `CERT_FILE` / `KEY_FILE` | `/etc/dsh-remote/tls/gateway-{cert,key}.pem` | TLS 证书/私钥 |
 | `APK_DIR` | `/opt/dsh-remote/apk` | **旧 APK 根目录**：仅作旧下载链路的兼容回退与回滚兜底，页面/索引不扫描它 |
 | `RESOURCE_DIR` | `/opt/dsh-remote/resources` | 分类根目录：`<RESOURCE_DIR>/<id>`（`dsh-remote`/`smartbill`/`relay`/`docs`） |
+| `CATEGORY_LABELS_FILE` | `/etc/dsh-remote/categories.json` | 分类**展示文案**覆盖文件（title/description），改动热加载、无需重启；文件不存在则用内置文案（见 §分类文案外置） |
 | `UPLOAD_TOKEN` | 空 | 上传/删除 Bearer 令牌；为空时上传/删除接口返回 404（禁用） |
 | `MAX_UPLOAD_BYTES` | `209715200`（200 MiB） | 单次上传大小上限（流式计数） |
 | `REGISTER_SECRET` | 空 | 可选；设置后连接器注册必须带相同 `secret` |

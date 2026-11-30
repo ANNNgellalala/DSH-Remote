@@ -24,6 +24,8 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { applyCategoryLabels, currentCategoryLabels, DEFAULT_LABELS_FILE } from './category-labels.mjs'
+
 /** Public download page (unchanged URL, now grouped by category ID). */
 export const DOWNLOAD_PAGE_PATH = '/__gateway/download'
 /** Canonical download URL prefix: /__gateway/resources/<id>/<name>. */
@@ -58,7 +60,7 @@ export const RESOURCE_CATEGORIES = [
     id: 'smartbill',
     title: 'SmartBill（我的账单）客户端',
     flavor: 'apk',
-    description: 'SmartBill 我的账单安卓客户端 APK（universal，debugsign 测试签名）。安装前请核对 sha256。'
+    description: 'SmartBill 我的账单安卓客户端 APK（universal，正式签名 CN=SmartBill）。安装前请核对 sha256。'
   },
   {
     id: 'relay',
@@ -312,14 +314,21 @@ export function scanCategory (categoryId, dir) {
  * @returns {Array<{id,title,description,flavor,dir,count,latest,files}>}
  */
 export function scanCategories (config = {}) {
+  // Display text may be overridden by CATEGORY_LABELS_FILE (hot-reloaded on
+  // mtime change); structure - id / flavor / dir / retention - still comes from
+  // RESOURCE_CATEGORIES above.
+  const labels = currentCategoryLabels(config.categoryLabelsFile ?? DEFAULT_LABELS_FILE, {
+    knownIds: RESOURCE_CATEGORIES.map((category) => category.id)
+  })
   return RESOURCE_CATEGORIES.map((category) => {
+    const view = applyCategoryLabels(category, labels)
     const dir = categoryDir(category.id, config)
     const files = scanCategory(category.id, dir)
     return {
       id: category.id,
       kind: category.id, // compatibility alias for older scripts/tests
-      title: category.title,
-      description: category.description,
+      title: view.title,
+      description: view.description,
       flavor: category.flavor,
       dir,
       count: files.length,
