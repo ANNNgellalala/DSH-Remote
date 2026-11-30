@@ -142,6 +142,13 @@ VPS 上只**新增**了 9443/tcp 与 `/opt/dsh-remote`、`/etc/dsh-remote`；原
 | `MAX_WS_MESSAGE_BYTES` | `16MiB` | 单条 WS 消息上限 |
 | `MAX_FRAME_BYTES` | `64MiB` | 隧道单帧上限 |
 | `MAX_STREAMS_PER_TUNNEL` | `256` | 单桌面并发流上限 |
+| `PHONE_BUFFER_PAUSE_BYTES` | `2MiB` | 单条手机 WS 积压超过即发 `ws-pause` |
+| `PHONE_BUFFER_RESUME_BYTES` | `512KiB` | 积压降到此值以下恢复 |
+| `PHONE_BUFFER_HARD_CAP_BYTES` | `8MiB` | 隧道级硬顶：超过直接暂停读连接器 socket |
+| `PHONE_PING_INTERVAL_MS` | `25000` | 手机 WS ping 间隔；`0` 关闭 |
+| `PHONE_PONG_TIMEOUT_MS` | `120000` | 无 pong 多久关闭该手机 WS |
+| `WS_GZ` | `true` | 隧道 `ws-msg` deflate 开关 |
+| `WS_GZ_MIN_BYTES` | `1024` | 低于此体积不压缩 |
 
 修改后 `systemctl restart dsh-remote-gateway`。
 
@@ -341,9 +348,21 @@ GET /__gateway/tunnel?token=<32hex>&name=<桌面名>&launchToken=<DSH launchToke
 | G→C | `{"id","kind":"ws-open","url","headers"}` | 打开一条 WebSocket 流 |
 | C→G | `{"id","kind":"ws-open-ok"[,"protocol"]}` | 上游 101 成功 |
 | C→G | `{"id","kind":"ws-open-fail","status","message"}` | 上游拒绝（status 透传给手机） |
-| 双向 | `{"id","kind":"ws-msg","op":1\|2,"b64"}` | WS 数据帧；`op` 可省略（默认 1=text，2=binary） |
+| 双向 | `{"id","kind":"ws-msg","op":1\|2,"b64"[,"gz":true]}` | WS 数据帧；`op` 可省略（默认 1=text，2=binary）。`gz:true` 表示 `b64` 是 **raw deflate** 后的字节（仅 ≥1 KiB 且更小时使用），接收方 inflate 后写回原样字节 |
 | 双向 | `{"id","kind":"ws-close","code","reason"}` | 关闭流；code/reason 可省略（默认 1000） |
+| G→C | `{"id","kind":"ws-pause","buffered"[,"id"]}` | 流控：手机侧积压过高，请 `pause()` 该上游 socket（需 `hello.caps` 含 `backpressure`） |
+| G→C | `{"id","kind":"ws-resume"}` | 流控解除，请 `resume()` |
+| C→G | `{"kind":"hello","version","caps":["backpressure","gz"]}` | 隧道建立后的能力声明；旧连接器不发，网关则按旧行为处理 |
 | C→G | `{"kind":"ping"}` → G→C `{"kind":"pong"}` | 连接器每 20s 一次；网关 60s 无任何帧判离线 |
+
+流控与手机侧活性（gateway 0.5.0+）：
+
+- 网关按手机 socket 的 `writableLength + bufferSize` 决策：单流 ≥ `PHONE_BUFFER_PAUSE_BYTES`（2 MiB）→
+  发 `ws-pause`；隧道总量 ≥ `PHONE_BUFFER_HARD_CAP_BYTES`（8 MiB）→ 直接暂停读隧道 socket（对旧连接器也有效）；
+  降到 `PHONE_BUFFER_RESUME_BYTES`（512 KiB）以下恢复。**不丢帧**，只是让 TCP 背压传导到 DSH host。
+- 网关对每条手机 WS 每 `PHONE_PING_INTERVAL_MS`（25 s）发 ping，`PHONE_PONG_TIMEOUT_MS`（120 s）
+  内无 pong 则关闭该流（1001 `ping-timeout`）。此前手机 WS 没有任何超时，静默卡死的连接会无限堆积。
+- `/__gateway/health` 的 `stats` 暴露 `gzFrames / gzSavedBytes / phonePingTimeouts / flowControlPauses`。
 
 实现约定：
 

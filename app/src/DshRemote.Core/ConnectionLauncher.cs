@@ -23,10 +23,12 @@ internal interface IConnectionLauncher
 internal sealed class HttpConnectionLauncher : IConnectionLauncher
 {
     private readonly Action<string>? _log;
+    private readonly TimeSpan _keepAliveTimeout;
 
-    public HttpConnectionLauncher(Action<string>? log = null)
+    public HttpConnectionLauncher(Action<string>? log = null, TimeSpan? keepAliveTimeout = null)
     {
         _log = log;
+        _keepAliveTimeout = keepAliveTimeout ?? TimeSpan.FromSeconds(45);
     }
 
     public async Task<LaunchedConnection> LaunchAsync(
@@ -71,7 +73,12 @@ internal sealed class HttpConnectionLauncher : IConnectionLauncher
         try
         {
             socket.Options.SetRequestHeader("Cookie", cookie);
+            // 15 s ping + a bounded wait for the pong: a socket that stops answering is a dead socket, not a
+            // healthy one that merely has no data. Without KeepAliveTimeout (.NET defaults to
+            // Timeout.InfiniteTimeSpan) the client only sends unsolicited PONGs and can never notice a
+            // half-open connection, which is what left the app showing "已连接" over a stalled link.
             socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(15);
+            socket.Options.KeepAliveTimeout = _keepAliveTimeout;
             socket.Options.RemoteCertificateValidationCallback = TlsPinning.CreateValidationCallback(pairing, _log);
             var muxUri = ToWebSocketUri(baseUri, MuxWire.RemoteMuxPath);
             await socket.ConnectAsync(muxUri, cancellationToken).ConfigureAwait(false);

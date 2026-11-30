@@ -64,7 +64,7 @@ public sealed partial class DshClient
 
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         var (mux, generation) = await WaitForMuxAsync(-1, cancellationToken).ConfigureAwait(false);
-        var args = DshArgs.Follow(sessionId, maxMessages, assistantStream: true);
+        var args = DshArgs.Follow(sessionId, maxMessages, assistantStream: _options.AssistantStream);
         FollowSnapshot? snapshot = null;
         var iterator = mux.OpenAsync(MuxWire.FollowEndpoint, args, cancellationToken).GetAsyncEnumerator(cancellationToken);
         try
@@ -233,7 +233,7 @@ public sealed partial class DshClient
 
     private async Task PumpFollowAsync(FollowSubscription subscription, CancellationToken cancellationToken)
     {
-        var args = DshArgs.Follow(subscription.SessionId, _options.FollowMaxMessages, assistantStream: true);
+        var args = DshArgs.Follow(subscription.SessionId, _options.FollowMaxMessages, assistantStream: _options.AssistantStream);
         var lastGeneration = -1L;
         try
         {

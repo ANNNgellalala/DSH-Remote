@@ -7,13 +7,23 @@ namespace DshRemote.Core.Tests;
 public sealed class FollowParsingTests
 {
     [Fact]
-    public void FollowArgs_WrapRequestAndUseLiteralAssistantStream()
+    public void FollowArgs_OmitAssistantStreamByDefault()
     {
         using var document = JsonDocument.Parse(JsonSerializer.Serialize(DshArgs.Follow("session-1", 40)));
         var request = document.RootElement.GetProperty("request");
         Assert.Equal("session", request.GetProperty("address").GetProperty("kind").GetString());
         Assert.Equal("session-1", request.GetProperty("address").GetProperty("sessionId").GetString());
         Assert.Equal(40, request.GetProperty("maxMessages").GetInt32());
+        // Token deltas are not rendered by this client, so they are not requested: they are bulk downlink
+        // for the whole duration of a run (see docs/issues/20261130-live-stream-heartbeat).
+        Assert.False(request.TryGetProperty("assistantStream", out _));
+    }
+
+    [Fact]
+    public void FollowArgs_UseLiteralTrueWhenAssistantStreamIsRequested()
+    {
+        using var document = JsonDocument.Parse(JsonSerializer.Serialize(DshArgs.Follow("session-1", 40, assistantStream: true)));
+        var request = document.RootElement.GetProperty("request");
         Assert.Equal(JsonValueKind.True, request.GetProperty("assistantStream").ValueKind);
     }
 

@@ -154,6 +154,45 @@ public sealed class DshClientTests
     }
 
     [Fact]
+    public async Task HttpTransportFailure_DoesNotAbortTheMuxSocket()
+    {
+        // Regression: a single flaky HTTP request used to abort the multiplexer, which forced a full
+        // /connect + follow re-subscribe cycle — the "false disconnect" reported from the phone. An HTTP
+        // error says nothing about the WebSocket's health, so the generation must survive it.
+        var launcher = new FakeLauncher();
+        launcher.Enqueue(new FakeRemoteSocket());
+        launcher.Enqueue(new FakeRemoteSocket());
+        var handler = new RecordingHttpHandler();
+        var calls = 0;
+        handler.Responder = request =>
+        {
+            calls++;
+            if (calls <= 2)
+            {
+                // Both attempts of the first RPC fail on the transport (the client retries once).
+                throw new HttpRequestException("connection reset by peer");
+            }
+
+            return RecordingHttpHandler.JsonResponse(TestJson.SuccessFromRequest(request.Body, """{"items":[]}"""));
+        };
+
+        await using var client = new DshClient(Options(launcher, handler));
+        await client.ConnectAsync(Pairing);
+        Assert.Equal(1, launcher.LaunchCount);
+
+        await Assert.ThrowsAsync<DshRemoteException>(() => client.ListSessionsAsync());
+
+        // Give a would-be reconnect a chance to start before asserting it did not.
+        await Task.Delay(150);
+        Assert.Equal(1, launcher.LaunchCount);
+        Assert.Equal(DshConnectionState.Connected, client.State);
+
+        // The same socket is still usable for the next request.
+        Assert.Empty(await client.ListSessionsAsync());
+        Assert.Equal(1, launcher.LaunchCount);
+    }
+
+    [Fact]
     public async Task ListSessionsAsync_PostsArgsEnvelopeToApiPath()
     {
         var launcher = new FakeLauncher();

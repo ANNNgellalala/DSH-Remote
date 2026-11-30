@@ -123,9 +123,8 @@ public sealed partial class DshClient
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException or ObjectDisposedException)
         {
-            // Only a lost transport is a caller-visible failure; CallAsync resolves the same condition by
-            // dropping the generation and surfacing Transport, so do the same here.
-            SignalTransportFailure(ex.Message);
+            // A lost transport here is caller-visible as Transport, but it must not abort the mux: this is a
+            // side request (the compact list) and a single failure says nothing about the WebSocket.
             throw new DshRemoteException(
                 DshRemoteException.Codes.Transport,
                 $"compact session list failed on the transport: {ex.Message}",
@@ -150,7 +149,6 @@ public sealed partial class DshClient
             }
             catch (Exception ex) when (ex is HttpRequestException or IOException)
             {
-                SignalTransportFailure(ex.Message);
                 throw new DshRemoteException(
                     DshRemoteException.Codes.Transport,
                     $"compact session list body read failed: {ex.Message}",

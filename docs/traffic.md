@@ -101,6 +101,6 @@ dotnet build/test-runner/bin/Debug/net10.0/TestRunner.dll     # RESULT passed=19
 
 - 列表瘦身依赖 relay ≥0.6.0；旧 relay 自动回退 `session/list`（行为不变，流量回到旧水平）。
 - 缓存是“视图缓存”，不是离线数据库：离开桌面时只能看缓存窗口；更老历史仍需桌面在线。
-- 网关 gzip 只覆盖 HTTP（列表/历史/一元 RPC）；WS 帧当前不压缩——由第 2 项把 WS 快照从 ~1.4 MB 降到接近 0，暂不需要协议级压缩。
+- 网关 gzip 只覆盖 HTTP（列表/历史/一元 RPC）；WS 帧在**手机↔网关**这一跳仍不压缩，但**桌面↔网关的隧道 ws-msg 自 gateway 0.5.0 / relay 0.7.2 起会做 deflate**（`gz` 标志，≥1 KiB，`WS_GZ=0`/`DSH_RELAY_WS_GZ=0` 可关）。实测会话内容隧道字节 ~2.05× 缩减（见 [issue-20261130-live-stream-heartbeat.md](issue-20261130-live-stream-heartbeat.md) §8.3）。
 - 图片缓存按附件 id 内容寻址，附件改 id（重新上传）会重新缓存，旧文件由 64 MB 预算淘汰。
 

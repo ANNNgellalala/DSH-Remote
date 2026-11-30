@@ -117,6 +117,23 @@ export function loadConfig (pkgRoot) {
     maxWsMessageBytes: envInt('MAX_WS_MESSAGE_BYTES', 16 * 1024 * 1024),
     maxFrameBytes: envInt('MAX_FRAME_BYTES', 64 * 1024 * 1024),
     maxStreamsPerTunnel: envInt('MAX_STREAMS_PER_TUNNEL', 256),
+    // --- flow control -------------------------------------------------------
+    // A phone that stops reading (screen off, suspended radio) used to make the
+    // gateway buffer session frames without bound. When the bytes queued for a
+    // phone socket pass the high watermark the gateway asks the desktop
+    // connector to pause that upstream stream, and - as a hard stop - pauses
+    // reading the tunnel itself. Nothing is dropped; the backlog stays small.
+    phoneBufferPauseBytes: envInt('PHONE_BUFFER_PAUSE_BYTES', 2 * 1024 * 1024),
+    phoneBufferResumeBytes: envInt('PHONE_BUFFER_RESUME_BYTES', 512 * 1024),
+    phoneBufferHardCapBytes: envInt('PHONE_BUFFER_HARD_CAP_BYTES', 8 * 1024 * 1024),
+    // --- phone liveness -----------------------------------------------------
+    // The gateway pings each phone WebSocket; a socket that stops answering is
+    // closed instead of silently accumulating a multi-megabyte backlog.
+    phonePingIntervalMs: envInt('PHONE_PING_INTERVAL_MS', 25_000),
+    phonePongTimeoutMs: envInt('PHONE_PONG_TIMEOUT_MS', 120_000),
+    // Deflate `ws-msg` payloads inside the tunnel (phone bytes are unchanged).
+    wsGz: envBool('WS_GZ', true),
+    wsGzMinBytes: envInt('WS_GZ_MIN_BYTES', 1024),
     logLevel: envString('LOG_LEVEL', 'info').toLowerCase(),
     nodeEnv: envString('NODE_ENV', 'production'),
     tls: undefined

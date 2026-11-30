@@ -34,6 +34,20 @@ public sealed class DshClientOptions
     public int FollowMaxMessages { get; init; } = 1;
 
     /// <summary>
+    /// Ask <c>session/follow</c> for <c>assistant-stream</c> token deltas. Off by default: this client does
+    /// not render them (the transcript comes from durable <c>event</c> frames and a local reveal pump), so
+    /// they are pure downlink volume for the whole duration of a run.
+    /// </summary>
+    public bool AssistantStream { get; init; }
+
+    /// <summary>
+    /// How long the WebSocket may stay silent before the transport is considered dead. Paired with a 15 s
+    /// keep-alive ping, this bounds how long a half-open socket (phone suspended, NAT entry dropped) can
+    /// masquerade as "connected".
+    /// </summary>
+    public TimeSpan KeepAliveTimeout { get; init; } = TimeSpan.FromSeconds(45);
+
+    /// <summary>
     /// How long a new follow consumer waits for a previous subscription slot to drain before reporting
     /// <c>session/follow-busy</c>. The default covers the logical-stream cancel frame.
     /// </summary>
@@ -112,7 +126,7 @@ public sealed partial class DshClient
     public DshClient(DshClientOptions options)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
-        _launcher = options.Launcher ?? new HttpConnectionLauncher(options.Log);
+        _launcher = options.Launcher ?? new HttpConnectionLauncher(options.Log, options.KeepAliveTimeout);
     }
 
     public DshConnectionState State
@@ -575,7 +589,11 @@ public sealed partial class DshClient
             }
             catch (Exception ex) when (ex is HttpRequestException or IOException or ObjectDisposedException)
             {
-                SignalTransportFailure(ex.Message);
+                // A per-request transport error is NOT proof that the mux WebSocket is dead: the two hops are
+                // independent, and a single reset/timeout used to abort a healthy socket, forcing a whole
+                // new /connect + follow re-subscribe (the "false disconnect" the user sees). Retry once on
+                // the same generation; if the socket really is gone, the transport keep-alive notices within
+                // KeepAliveTimeout and the supervisor reconnects on its own.
                 if (attempt >= 1)
                 {
                     throw new DshRemoteException(
@@ -592,7 +610,7 @@ public sealed partial class DshClient
             {
                 if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                 {
-                    SignalTransportFailure($"RPC '{method}' answered HTTP {(int)response.StatusCode}");
+                    SignalAuthFailure($"RPC '{method}' answered HTTP {(int)response.StatusCode}");
                     if (attempt >= 1)
                     {
                         var code = response.StatusCode == HttpStatusCode.Unauthorized
@@ -627,7 +645,16 @@ public sealed partial class DshClient
         }
     }
 
-    private void SignalTransportFailure(string reason)
+    /// <summary>
+    /// Tear down the mux because its credential is no longer usable.
+    /// </summary>
+    /// <remarks>
+    /// Only for authentication failures (HTTP 401/403): the API cookie is bound to the DSH peer that was
+    /// created by <c>/connect</c>, so a rejected cookie needs a fresh generation before any retry can work.
+    /// A generic HTTP transport error (reset, timeout, 5xx) must NOT come here — it says nothing about the
+    /// WebSocket's health and aborting on it turned one flaky request into a full reconnect cycle.
+    /// </remarks>
+    private void SignalAuthFailure(string reason)
     {
         MuxConnection? mux;
         lock (_gate)
@@ -635,7 +662,7 @@ public sealed partial class DshClient
             mux = _mux;
         }
 
-        mux?.Abort(new DshRemoteException(DshRemoteException.Codes.Transport, reason));
+        mux?.Abort(new DshRemoteException(DshRemoteException.Codes.Unauthorized, reason));
     }
 
     // ---- waiting for a connection generation --------------------------------------------------------

@@ -15,6 +15,7 @@
 
 import crypto from 'node:crypto'
 import { EventEmitter } from 'node:events'
+import zlib from 'node:zlib'
 
 export const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
@@ -29,6 +30,7 @@ export const WS_OPCODE = Object.freeze({
 
 /** Kinds in the gateway <-> connector JSON frame protocol (v1). */
 export const TUNNEL_FRAME = Object.freeze({
+  HELLO: 'hello',
   HTTP: 'http',
   HTTP_END: 'http-end',
   HTTP_RES: 'http-res',
@@ -38,8 +40,23 @@ export const TUNNEL_FRAME = Object.freeze({
   WS_OPEN_FAIL: 'ws-open-fail',
   WS_MSG: 'ws-msg',
   WS_CLOSE: 'ws-close',
+  WS_PAUSE: 'ws-pause',
+  WS_RESUME: 'ws-resume',
   PING: 'ping',
   PONG: 'pong'
+})
+
+/**
+ * Optional capabilities a connector advertises in its opening `hello` frame.
+ * The gateway only uses a capability when the peer lists it, so an older
+ * connector keeps working on the new gateway (and vice versa: an unknown
+ * `hello` frame is ignored by an older gateway).
+ */
+export const TUNNEL_CAPABILITIES = Object.freeze({
+  /** Honours `ws-pause`/`ws-resume`: stops reading the upstream socket. */
+  BACKPRESSURE: 'backpressure',
+  /** May deflate `ws-msg` payloads (`gz: true`). */
+  GZ: 'gz'
 })
 
 /** Headers that only describe one hop and must never be forwarded. */
@@ -237,8 +254,68 @@ export function buildWsOpenFail ({ id, status, message }) {
 }
 
 /** op: 1 = text, 2 = binary (matches WebSocket opcodes). */
-export function buildWsMsg ({ id, op, b64 }) {
-  return { id, kind: TUNNEL_FRAME.WS_MSG, op: op === 2 ? 2 : 1, b64: String(b64 ?? '') }
+export function buildWsMsg ({ id, op, b64, gz }) {
+  const frame = { id, kind: TUNNEL_FRAME.WS_MSG, op: op === 2 ? 2 : 1, b64: String(b64 ?? '') }
+  if (gz === true) frame.gz = true
+  return frame
+}
+
+export function buildWsPause ({ id, buffered }) {
+  const frame = { id, kind: TUNNEL_FRAME.WS_PAUSE }
+  if (Number.isFinite(buffered)) frame.buffered = Math.round(buffered)
+  return frame
+}
+
+export function buildWsResume ({ id }) {
+  return { id, kind: TUNNEL_FRAME.WS_RESUME }
+}
+
+/** Capability advertisement sent by a connector right after the tunnel opens. */
+export function buildHello ({ version, caps }) {
+  return { kind: TUNNEL_FRAME.HELLO, version: String(version ?? ''), caps: Array.isArray(caps) ? caps.map(String) : [] }
+}
+
+/**
+ * Smallest payload worth deflating. Below it the base64 inflation (+33 %)
+ * would eat the win; above it JSON session frames compress 4-8x.
+ */
+export const WS_MSG_GZ_MIN_BYTES = 1024
+
+/**
+ * Pack one WS payload for the tunnel: raw base64 by default, deflate+b64 when
+ * that is smaller. `enabled=false` forces the plain form (kill switch).
+ * Deflate never changes the bytes the phone's WebSocket sees - only the
+ * desktop <-> gateway hop shrinks.
+ *
+ * @param {Buffer} payload
+ * @param {{enabled?: boolean, minBytes?: number}} options
+ * @returns {{b64: string, gz: boolean, storedBytes: number}}
+ */
+export function packWsPayload (payload, { enabled = true, minBytes = WS_MSG_GZ_MIN_BYTES } = {}) {
+  const plain = payload.toString('base64')
+  if (!enabled || payload.length < minBytes) return { b64: plain, gz: false, storedBytes: plain.length }
+  try {
+    const packed = zlib.deflateRawSync(payload, { level: zlib.constants.Z_BEST_SPEED })
+    const b64 = packed.toString('base64')
+    if (b64.length < plain.length) return { b64, gz: true, storedBytes: b64.length }
+  } catch {
+    // Fall through to the plain (always correct) form.
+  }
+  return { b64: plain, gz: false, storedBytes: plain.length }
+}
+
+/**
+ * Unpack a `ws-msg` payload. `maxBytes` bounds the inflated size so a hostile
+ * or corrupt frame cannot expand without limit.
+ *
+ * @param {{b64?: string, gz?: boolean}} frame
+ * @param {number} maxBytes
+ * @returns {Buffer}
+ */
+export function unpackWsPayload (frame, maxBytes) {
+  const raw = Buffer.from(String(frame?.b64 ?? ''), 'base64')
+  if (frame?.gz !== true) return raw
+  return zlib.inflateRawSync(raw, { maxOutputLength: Math.max(1, Number(maxBytes) || 16 * 1024 * 1024) })
 }
 
 export function buildWsClose ({ id, code, reason }) {
@@ -440,6 +517,9 @@ export class WsConnection extends EventEmitter {
     this.closed = false
     this.lastCloseCode = undefined
     this.lastCloseReason = ''
+    /** True when the last write was queued beyond the socket's high-water mark. */
+    this.backpressured = false
+    this.readPaused = false
     this.parser = new WsFrameParser({ expectMasked: !masked, maxMessageBytes })
     socket.on('data', (chunk) => this.feed(chunk))
     socket.on('error', (error) => {
@@ -493,10 +573,39 @@ export class WsConnection extends EventEmitter {
     }
   }
 
+  /**
+   * Bytes Node still has queued for this socket (user-space write buffer)
+   * plus what the kernel has not drained. This is the number that used to grow
+   * without bound for a phone that stopped reading.
+   */
+  get bufferedBytes () {
+    if (!this.socket || this.socket.destroyed) return 0
+    return this.socket.writableLength + (this.socket.bufferSize ?? 0)
+  }
+
+  /** Stop reading frames from this socket (upstream backpressure). */
+  pauseRead () {
+    if (this.readPaused || this.closed || !this.socket || this.socket.destroyed) return false
+    this.readPaused = true
+    try { this.socket.pause() } catch {}
+    return true
+  }
+
+  /** Resume reading after {@link pauseRead}. */
+  resumeRead () {
+    if (!this.readPaused || this.closed || !this.socket || this.socket.destroyed) return false
+    this.readPaused = false
+    try { this.socket.resume() } catch {}
+    return true
+  }
+
   send (buffer) {
     if (this.closed || this.socket.destroyed) return false
     try {
-      this.socket.write(buffer)
+      // The return value is the socket's backpressure signal: false means the
+      // data was queued past the high-water mark. Callers use bufferedBytes /
+      // backpressured to decide whether to pause the upstream producer.
+      this.backpressured = this.socket.write(buffer) === false
       return true
     } catch {
       this.destroy()

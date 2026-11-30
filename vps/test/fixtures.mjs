@@ -16,7 +16,7 @@ import { RESOURCE_CATEGORIES } from '../resources.mjs'
 import { handleResourcesRequest } from '../resources-http.mjs'
 
 export const GATEWAY = Object.freeze({
-  version: '0.4.0',
+  version: '0.5.0',
   name: 'DSH Remote Gateway',
   fp: 'a'.repeat(64),
   tunnels: 1

@@ -24,10 +24,16 @@ import https from 'node:https'
 import net from 'node:net'
 import tls from 'node:tls'
 
+import { buildHello, buildWsMsg, packWsPayload } from './tunnel-codec.mjs'
+
 const CONNECT_TIMEOUT_MS = 10000
 const PING_INTERVAL_MS = 20000
 const PONG_TIMEOUT_MS = 60000
 const MAX_BODY_BYTES = 64 * 1024 * 1024
+/** Advertised to the gateway in the opening `hello` frame. */
+const CONNECTOR_CAPS = ['backpressure', 'gz']
+/** Kill switch: DSH_RELAY_WS_GZ=0 disables payload deflate on the tunnel. */
+const WS_GZ_ENABLED = !['0', 'false', 'no', 'off'].includes(String(process.env.DSH_RELAY_WS_GZ ?? '').toLowerCase())
 
 export function maskToken (token) {
   const text = String(token ?? '')
@@ -300,6 +306,9 @@ class GatewayWebSocket {
  *   onState?: (state: object) => void
  * }} options
  */
+/** Advertised in the tunnel `hello` frame so the gateway can log/compare it. */
+export const CONNECTOR_VERSION = '0.7.2'
+
 export function createGatewayConnector (options) {
   const log = options.log ?? (() => {})
   const internalHost = options.internalHost ?? '127.0.0.1'
@@ -387,6 +396,10 @@ export function createGatewayConnector (options) {
         state.connectedAt = new Date().toISOString()
         state.lastPongAt = Date.now()
         log('[remote-relay] gateway: tunnel registered')
+        // Advertise capabilities: an older gateway ignores the frame, an older
+        // connector never sends it (and the gateway then keeps its legacy
+        // behaviour for that tunnel).
+        socket?.sendJson(buildHello({ version: CONNECTOR_VERSION, caps: CONNECTOR_CAPS }))
         startPing()
         emitState()
       },
@@ -456,6 +469,12 @@ export function createGatewayConnector (options) {
         return
       case 'ws-close':
         closeInternalWs(frame.id)
+        return
+      case 'ws-pause':
+        pauseInternalWs(frame.id, frame.buffered)
+        return
+      case 'ws-resume':
+        resumeInternalWs(frame.id)
         return
       default:
         return
@@ -553,7 +572,7 @@ export function createGatewayConnector (options) {
       agent: false
     })
     request.on('upgrade', (response, socket) => {
-      internalSockets.set(key, { socket, buffer: Buffer.alloc(0) })
+      internalSockets.set(key, { socket, buffer: Buffer.alloc(0), readPaused: false })
       socket.on('data', (chunk) => {
         const entry = internalSockets.get(key)
         if (!entry) return
@@ -595,7 +614,31 @@ export function createGatewayConnector (options) {
   /** Forward one internal WS frame, tagging op (1=text, 2=binary) for the gateway. */
   function socketSendFrameToGateway (id, payload, opcode) {
     const op = opcode === 0x2 ? 2 : 1
-    socket?.sendJson({ id, kind: 'ws-msg', b64: payload.toString('base64'), op })
+    const packed = packWsPayload(payload, { enabled: WS_GZ_ENABLED })
+    socket?.sendJson(buildWsMsg({ id, op, b64: packed.b64, gz: packed.gz }))
+  }
+
+  /**
+   * Gateway-driven backpressure: stop reading the upstream (DSH) socket so the
+   * host itself stops producing instead of the gateway buffering megabytes for
+   * a phone that is not reading.
+   */
+  function pauseInternalWs (id, buffered) {
+    const key = String(id)
+    const entry = internalSockets.get(key)
+    if (!entry || entry.readPaused) return
+    entry.readPaused = true
+    try { entry.socket.pause() } catch {}
+    if (process.env.GATEWAY_DEBUG === '1') log(`internal ws ${key} paused by gateway (buffered=${buffered ?? '?'})`)
+  }
+
+  function resumeInternalWs (id) {
+    const key = String(id)
+    const entry = internalSockets.get(key)
+    if (!entry || !entry.readPaused) return
+    entry.readPaused = false
+    try { entry.socket.resume() } catch {}
+    if (process.env.GATEWAY_DEBUG === '1') log(`internal ws ${key} resumed by gateway`)
   }
 
   function forwardToInternalWs (frame) {

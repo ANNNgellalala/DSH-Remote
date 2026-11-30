@@ -43,6 +43,7 @@ import {
 import { downloadPageHeaders } from './download-page.mjs'
 import { handleResourcesRequest } from './resources-http.mjs'
 import {
+  TUNNEL_CAPABILITIES,
   TUNNEL_FRAME,
   WsConnection,
   WsProtocolError,
@@ -52,6 +53,8 @@ import {
   buildWsClose,
   buildWsMsg,
   buildWsOpen,
+  buildWsPause,
+  buildWsResume,
   buildPong,
   connectorWsHeaders,
   maskSecret,
@@ -62,6 +65,7 @@ import {
   sanitizeRequestHeaders,
   timingSafeEquals,
   toWireHeaders,
+  unpackWsPayload,
   writeUpgradeResponse
 } from './proto.mjs'
 
@@ -86,7 +90,14 @@ const stats = {
   forwardedHttp: 0,
   forwardedWs: 0,
   rejected: 0,
-  lastError: null
+  lastError: null,
+  /** Tunnel `ws-msg` frames that arrived deflated, and the bytes they saved. */
+  gzFrames: 0,
+  gzSavedBytes: 0,
+  /** Post-upgrade phone sockets closed because they stopped answering pings. */
+  phonePingTimeouts: 0,
+  /** Hard-stop pauses applied because a phone's queue passed the watermark. */
+  flowControlPauses: 0
 }
 
 /** token -> Tunnel (kept while offline for friendly error pages). */
@@ -119,10 +130,35 @@ class Tunnel {
     this.remoteAddress = null
     this.streams = new Map()
     this.cookiePairs = new Set()
+    /** Capabilities the connector advertised in its `hello` frame. */
+    this.caps = new Set()
+    this.connectorVersion = null
+    /** True while reading from the connector is paused for flow control. */
+    this.readPaused = false
   }
 
   get online () {
     return this.state === 'online' && this.conn !== null
+  }
+
+  hasCap (capability) {
+    return this.caps.has(capability)
+  }
+
+  /**
+   * Bytes queued towards the phones of this tunnel. This is what used to grow
+   * without bound while an app was in the background; it now drives the
+   * pause/resume decisions.
+   */
+  phoneBufferedBytes () {
+    let total = 0
+    for (const stream of this.streams.values()) {
+      if (stream.kind !== 'ws') continue
+      const socket = stream.ws?.socket ?? stream.socket
+      if (!socket || socket.destroyed) continue
+      total += socket.writableLength + (socket.bufferSize ?? 0)
+    }
+    return total
   }
 
   attach (conn, { name, launchToken, remoteAddress }) {
@@ -137,6 +173,11 @@ class Tunnel {
     this.lastActivityAt = Date.now()
     this.remoteAddress = remoteAddress ?? null
     this.offlineSince = null
+    // A fresh connector has not advertised anything yet (it may be an older
+    // build that never sends `hello`).
+    this.caps = new Set()
+    this.connectorVersion = null
+    this.readPaused = false
   }
 
   detach (reason) {
@@ -144,6 +185,8 @@ class Tunnel {
     this.conn = null
     this.state = 'offline'
     this.offlineSince = Date.now()
+    this.readPaused = false
+    this.caps = new Set()
     this.failStreams(reason)
     return conn
   }
@@ -367,6 +410,90 @@ function captureAuthCookies (tunnel, headers) {
 }
 
 // ---------------------------------------------------------------------------
+// Flow control + phone liveness
+// ---------------------------------------------------------------------------
+
+/**
+ * Keep the bytes queued for a phone bounded.
+ *
+ * Two levels, both derived from the same watermark:
+ *   1. advisory (per stream): `ws-pause`/`ws-resume` ask the connector to stop
+ *      reading its upstream socket, so the DSH host itself stops producing.
+ *   2. hard stop (per tunnel): pause reading the connector socket. Works even
+ *      with a connector that does not understand `ws-pause`, and bounds the
+ *      gateway's own memory.
+ *
+ * Nothing is dropped: the backlog is held by TCP flow control instead of growing
+ * in user space, and the heartbeat frames never queue behind megabytes.
+ */
+function applyFlowControl (tunnel) {
+  if (!tunnel.online) return
+  const pauseAbove = config.phoneBufferPauseBytes
+  const resumeBelow = config.phoneBufferResumeBytes
+  const hardCap = config.phoneBufferHardCapBytes
+
+  if (tunnel.hasCap(TUNNEL_CAPABILITIES.BACKPRESSURE)) {
+    for (const stream of tunnel.streams.values()) {
+      if (stream.kind !== 'ws' || stream.settled) continue
+      const socket = stream.ws?.socket ?? stream.socket
+      if (!socket || socket.destroyed) continue
+      const queued = socket.writableLength + (socket.bufferSize ?? 0)
+      if (!stream.upstreamPaused && queued >= pauseAbove) {
+        stream.upstreamPaused = true
+        tunnel.send(buildWsPause({ id: stream.id, buffered: queued }))
+        log('debug', `ws stream ${stream.id} paused upstream (${queued} bytes queued)`)
+      } else if (stream.upstreamPaused && queued <= resumeBelow) {
+        stream.upstreamPaused = false
+        tunnel.send(buildWsResume({ id: stream.id }))
+        log('debug', `ws stream ${stream.id} resumed upstream (${queued} bytes queued)`)
+      }
+    }
+  }
+
+  const buffered = tunnel.phoneBufferedBytes()
+  if (!tunnel.readPaused && buffered >= hardCap) {
+    tunnel.readPaused = true
+    stats.flowControlPauses += 1
+    tunnel.conn?.pauseRead()
+    log('warn', `desktop ${tunnel.name}: ${buffered} bytes queued for phones; pausing the tunnel read`)
+  } else if (tunnel.readPaused && buffered <= resumeBelow) {
+    tunnel.readPaused = false
+    tunnel.conn?.resumeRead()
+    log('info', `desktop ${tunnel.name}: backlog drained to ${buffered} bytes; resuming the tunnel read`)
+  }
+}
+
+/**
+ * Ping one phone WebSocket and close it when it stops answering.
+ *
+ * Without this a suspended phone left a zombie that kept a multi-megabyte
+ * backlog (and the app could not tell "no data" from "link dead"). A closed
+ * socket makes the app reconnect, which is cheap once the live subscription is
+ * paused in the background.
+ */
+function startPhoneHeartbeat (tunnel, stream) {
+  const interval = config.phonePingIntervalMs
+  if (!(interval > 0)) return
+  const state = { lastSeenAt: Date.now() }
+  stream.heartbeat = state
+  const timer = setInterval(() => {
+    if (stream.settled || !stream.ws) return
+    const silentFor = Date.now() - state.lastSeenAt
+    if (silentFor > config.phonePongTimeoutMs) {
+      stats.phonePingTimeouts += 1
+      log('warn', `phone ws ${stream.id} silent for ${silentFor}ms (no pong); closing (desktop ${tunnel.name})`)
+      clearInterval(timer)
+      stream.pingTimer = undefined
+      dropStream(tunnel, stream.id, { notify: true, code: 1001, reason: 'ping-timeout' })
+      return
+    }
+    try { stream.ws.ping(Buffer.from('gw')) } catch {}
+  }, interval)
+  timer.unref?.()
+  stream.pingTimer = timer
+}
+
+// ---------------------------------------------------------------------------
 // Stream lifecycle
 // ---------------------------------------------------------------------------
 
@@ -375,6 +502,7 @@ function dropStream (tunnel, id, options = {}) {
   if (!stream) return
   tunnel.streams.delete(id)
   if (stream.timer) clearTimeout(stream.timer)
+  if (stream.pingTimer) clearInterval(stream.pingTimer)
   if (stream.settled) return
   stream.settled = true
 
@@ -510,6 +638,17 @@ function onConnectorFrame (tunnel, data, opcode) {
   const id = frame.id === undefined || frame.id === null ? '' : String(frame.id)
 
   switch (frame.kind) {
+    case TUNNEL_FRAME.HELLO:
+      // Capability advertisement (newer connectors only; older ones never send
+      // it, which simply leaves the tunnel without optional capabilities).
+      tunnel.caps = new Set(
+        Array.isArray(frame.caps) ? frame.caps.map((cap) => String(cap)).filter((cap) => cap !== '') : []
+      )
+      tunnel.connectorVersion = typeof frame.version === 'string' ? frame.version.slice(0, 32) : null
+      // Info level on purpose: this single line tells an operator which flow-control
+      // features are actually active for this desktop (an older bundle shows fewer).
+      log('info', `desktop ${tunnel.name} connector v${tunnel.connectorVersion ?? '?'} caps=[${[...tunnel.caps].join(',') || 'none'}]`)
+      return
     case TUNNEL_FRAME.PING:
       tunnel.send(buildPong())
       return
@@ -608,6 +747,7 @@ function onHttpEnd (tunnel, id) {
     log('warn', `cannot write response for stream ${id}: ${error && error.message ? error.message : String(error)}`)
     try { res.destroy() } catch {}
   }
+  applyFlowControl(tunnel)
 }
 
 function onHttpError (tunnel, id, frame) {
@@ -656,8 +796,16 @@ function onWsOpenOk (tunnel, id, frame) {
   stream.ws = ws
   ws.on('message', (data, opcode) => {
     if (stream.settled) return
+    if (stream.heartbeat) stream.heartbeat.lastSeenAt = Date.now()
     tunnel.send(buildWsMsg({ id, op: opcode, b64: data.toString('base64') }))
   })
+  ws.on('pong', () => {
+    if (stream.heartbeat) stream.heartbeat.lastSeenAt = Date.now()
+  })
+  // Re-evaluate flow control as soon as the phone drains some of its backlog.
+  stream.socket.on('drain', () => applyFlowControl(tunnel))
+  startPhoneHeartbeat(tunnel, stream)
+  applyFlowControl(tunnel)
   ws.on('remoteClose', (code, reason) => {
     if (stream.settled) return
     stream.closeSent = true
@@ -690,7 +838,23 @@ function onWsOpenOk (tunnel, id, frame) {
 function onWsMessage (tunnel, id, frame) {
   const stream = tunnel.streams.get(id)
   if (!stream || stream.kind !== 'ws' || stream.state !== 'open' || stream.settled || !stream.ws) return
-  const data = Buffer.from(String(frame.b64 ?? ''), 'base64')
+  let data
+  try {
+    data = unpackWsPayload(frame, config.maxWsMessageBytes)
+    if (frame.gz === true) {
+      // What the frame actually cost on the wire vs. what the plain (uncompressed)
+      // base64 form would have cost: both counted as base64 characters, so the
+      // difference is the payload the deflate hop saved.
+      const wireBytes = String(frame.b64 ?? '').length
+      const plainBytes = Buffer.from(data).toString('base64').length
+      stats.gzFrames += 1
+      stats.gzSavedBytes += Math.max(0, plainBytes - wireBytes)
+    }
+  } catch (error) {
+    log('warn', `ws stream ${id} carried a corrupt payload: ${error && error.message ? error.message : String(error)}`)
+    dropStream(tunnel, id, { notify: true, code: 1009, reason: 'bad-payload' })
+    return
+  }
   if (data.length > config.maxWsMessageBytes) {
     log('warn', `ws stream ${id} exceeded message limit (${data.length} bytes); closing`)
     dropStream(tunnel, id, { notify: true, code: 1009, reason: 'message-too-big' })
@@ -920,7 +1084,11 @@ function handleHealth (req, res) {
       connect: stats.connectRequests,
       forwardedHttp: stats.forwardedHttp,
       forwardedWs: stats.forwardedWs,
-      rejected: stats.rejected
+      rejected: stats.rejected,
+      gzFrames: stats.gzFrames,
+      gzSavedBytes: stats.gzSavedBytes,
+      phonePingTimeouts: stats.phonePingTimeouts,
+      flowControlPauses: stats.flowControlPauses
     }
   })
 }
@@ -1082,6 +1250,9 @@ server.requestTimeout = 300_000
 const watchdog = setInterval(() => {
   const now = Date.now()
   for (const tunnel of [...tunnels.values()]) {
+    // Safety net for flow control: a missed 'drain' must not leave a tunnel
+    // paused forever.
+    if (tunnel.online) applyFlowControl(tunnel)
     if (tunnel.online && tunnel.lastActivityAt && now - tunnel.lastActivityAt > config.tunnelSilenceTimeoutMs) {
       log('warn', `desktop ${tunnel.name} silent for >${config.tunnelSilenceTimeoutMs}ms; marking offline (token ${maskSecret(tunnel.token)})`)
       const conn = tunnel.detach('heartbeat-timeout')

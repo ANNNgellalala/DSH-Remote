@@ -34,10 +34,47 @@ public static class PlatformServices
 
     /// <summary>
     /// True while the app has a resumed (visible) activity. The shared layer uses it to decide whether an
-    /// approval/question/turn-finished event should raise a system notification (background only).
-    /// Android sets it from <c>MainActivity.OnResume</c>/<c>OnPause</c>; other platforms leave the default.
+    /// approval/question/turn-finished event should raise a system notification (background only), and to
+    /// pause the live <c>session/follow</c> subscription while nothing can be seen.
+    /// <para>
+    /// Defaults to <see langword="true"/>: a host that never reports lifecycle state (desktop, tests,
+    /// generic heads) is assumed visible. Android sets it from <c>MainActivity.OnResume</c> (true) and
+    /// <c>OnPause</c>/<c>OnDestroy</c> (false). Defaulting to false would silently suspend live updates on
+    /// every non-Android head.
+    /// </para>
     /// </summary>
-    public static bool AppForeground { get; set; }
+    public static bool AppForeground
+    {
+        get => _appForeground;
+        set
+        {
+            if (_appForeground == value)
+            {
+                return;
+            }
+
+            _appForeground = value;
+            // Live-session subscriptions pause while the app is backgrounded: nobody is reading the
+            // transcript, so streaming it costs battery, traffic and (before the transport fix) filled the
+            // WebSocket until the link was declared dead.
+            try
+            {
+                AppForegroundChanged?.Invoke(value);
+            }
+            catch
+            {
+                // A subscriber must never break lifecycle handling.
+            }
+        }
+    }
+
+    /// <summary>
+    /// Raised after <see cref="AppForeground"/> changes. Subscribers run on the thread that changed it
+    /// (the Android UI thread), so they must not block.
+    /// </summary>
+    public static event Action<bool>? AppForegroundChanged;
+
+    private static bool _appForeground = true;
 
     /// <summary>
     /// System bars + display-cutout insets in device-independent pixels, set by the Android activity from

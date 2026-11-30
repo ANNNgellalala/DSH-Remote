@@ -99,11 +99,18 @@ internal static class DshArgs
     public static JsonElement EventsStream() => EmptyObject;
 
     /// <summary>
-    /// <c>session/follow</c> → <c>{"request":{address,maxMessages,assistantStream:true}}</c>.
+    /// <c>session/follow</c> → <c>{"request":{address,maxMessages[,assistantStream:true]}}</c>.
     /// The stream's first frame is a <c>snapshot</c>; durable <c>event</c> frames follow (plus cursorless
     /// <c>assistant-stream</c> frames when enabled).
     /// </summary>
-    public static JsonElement Follow(string sessionId, int maxMessages = 80, bool assistantStream = true)
+    /// <remarks>
+    /// <paramref name="assistantStream"/> defaults to <c>false</c>: those frames are process-local token
+    /// deltas that this client never renders (the transcript is driven by durable <c>event</c> frames plus a
+    /// local reveal pump), yet they are streamed for the whole run. Requesting them while nobody is looking
+    /// was a large share of the "bulk session content" that filled the phone's WebSocket. Pass
+    /// <c>true</c> only for a consumer that actually uses the deltas.
+    /// </remarks>
+    public static JsonElement Follow(string sessionId, int maxMessages = 80, bool assistantStream = false)
     {
         var request = new Dictionary<string, object?>
         {

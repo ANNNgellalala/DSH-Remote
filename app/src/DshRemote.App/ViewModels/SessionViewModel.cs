@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Windows.Input;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
+using DshRemote.App.Platform;
 using DshRemote.App.Services;
 using DshRemote.Core;
 
@@ -73,6 +74,29 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
     private int _followResyncStreak;
     private volatile bool _followGaveUp;
 
+    // ---- live-subscription suspension ----------------------------------------------------------
+    // Nobody reads the transcript while the app is in the background, so the follow stream is closed
+    // instead of streaming a whole agent run into the socket: with the old behaviour that traffic filled
+    // the phone's WebSocket (and, on the LAN path, starved the DSH host's 2 s heartbeat until it dropped
+    // the mux). On resume the subscription is re-opened from the persisted baseline and the gap is closed
+    // with an explicit snapshot, so nothing is lost - only the bytes nobody saw are never sent.
+    private readonly object _followSuspendGate = new();
+    private volatile bool _followSuspended;
+    private CancellationTokenSource? _followSuspendCts;
+    private TaskCompletionSource<bool>? _followResumeSignal;
+    private bool _followForegroundHooked;
+    private long _followSuspendedAtTick;
+
+    // Silent-gap detection: the state poll compares the host's log cursor with the last applied seq.
+    private long _silentGapSince;
+    private int _silentGapRepairing;
+
+    /// <summary>How far behind the host cursor must be before it counts as a real gap (not in-flight frames).</summary>
+    private const long MinSilentGapEvents = 3;
+
+    /// <summary>How long the gap must persist before repairing, so ordinary streaming never triggers it.</summary>
+    private const long SilentGapGraceMs = 6000;
+
     /// <summary>
     /// Test seam: replaces <see cref="FollowRetryInterval"/> waits so retry-cap behaviour can be exercised
     /// without making the suite wait 25 s. Production code leaves this <c>null</c>.
@@ -95,6 +119,13 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
     private DispatcherTimer? _liveFlushTimer;
     private const int LiveBatchMax = 128;
     private static readonly TimeSpan LiveFlushInterval = TimeSpan.FromMilliseconds(120);
+
+    /// <summary>
+    /// Hard ceiling for the pending live-event queue. Reaching it means the UI is far behind the stream;
+    /// the queue is dropped and a snapshot resync is scheduled instead of rendering thousands of rows.
+    /// </summary>
+    internal const int LiveQueueMax = 2000;
+    private bool _liveOverflowed;
 
     /// <summary>Optimistic user bubbles waiting for their durable <c>user/message</c> echo.</summary>
     private readonly List<PendingUserPrompt> _pendingUserPrompts = new();
@@ -1652,6 +1683,8 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
         _observeTask = null;
         _historyLoaded = false;
         _pending.Clear();
+        _liveQueue.Clear();
+        _liveOverflowed = false;
         _cacheRecords.Clear();
         _cacheDirty = false;
         _cacheCursor = 0;
@@ -1692,6 +1725,7 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
             }
 
             _historyLoaded = true;
+            DrainPendingEvents();
             _stateTimer.Start();
             FirstPageMilliseconds = firstPageStopwatch.ElapsedMilliseconds;
             IsLoading = false;
@@ -1746,6 +1780,9 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
                     ApplyRuntimeState(snapshot.State);
                 }
 
+                // Only stream live events while somebody can see them; a backgrounded app closes the
+                // subscription and re-opens it (with one snapshot) on return.
+                HookFollowForeground();
                 _observeTask = FollowLoopAsync(_follow, cts.Token);
                 if (_client.State == DshConnectionState.Reconnecting)
                 {
@@ -2155,6 +2192,148 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
         "session/title-llm-request";
 
     /// <summary>
+    /// Closes or re-opens the live subscription when the app moves between foreground and background.
+    /// Backgrounding is not a failure: the retry budget is untouched, and returning re-opens the stream
+    /// from the baseline this view-model already persisted.
+    /// </summary>
+    internal void SetFollowSuspended(bool suspended)
+    {
+        lock (_followSuspendGate)
+        {
+            if (_followGaveUp || _disposed || !IsFollowMode || _followSuspended == suspended)
+            {
+                return;
+            }
+
+            if (suspended)
+            {
+                _followSuspended = true;
+                _followSuspendedAtTick = Environment.TickCount64;
+                _followResumeSignal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                // Cancelling the pass' linked source ends the enumeration; the loop then waits for the
+                // resume signal instead of counting a retry.
+                try { _followSuspendCts?.Cancel(); } catch { /* already disposed */ }
+            }
+            else
+            {
+                _followSuspended = false;
+                var cts = _followSuspendCts;
+                _followSuspendCts = null;
+                try { cts?.Dispose(); } catch { /* ignored */ }
+                _followResumeSignal?.TrySetResult(true);
+                _followResumeSignal = null;
+            }
+        }
+    }
+
+    /// <summary>True when the live subscription is currently closed because the app is in the background.</summary>
+    public bool IsFollowSuspended
+    {
+        get
+        {
+            lock (_followSuspendGate)
+            {
+                return _followSuspended;
+            }
+        }
+    }
+
+    private void HookFollowForeground()
+    {
+        if (_followForegroundHooked)
+        {
+            return;
+        }
+
+        _followForegroundHooked = true;
+        PlatformServices.AppForegroundChanged += OnAppForegroundChanged;
+        // Start from the current state: a view-model created while backgrounded must not subscribe.
+        SetFollowSuspended(!PlatformServices.AppForeground);
+    }
+
+    private void UnhookFollowForeground()
+    {
+        if (!_followForegroundHooked)
+        {
+            return;
+        }
+
+        _followForegroundHooked = false;
+        PlatformServices.AppForegroundChanged -= OnAppForegroundChanged;
+    }
+
+    private void OnAppForegroundChanged(bool foreground) => SetFollowSuspended(!foreground);
+
+    /// <summary>
+    /// Blocks the loop while the subscription is suspended. Returns <see langword="false"/> when the
+    /// caller should stop (session torn down or cancelled).
+    /// </summary>
+    private async Task<bool> WaitWhileFollowSuspendedAsync(CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            Task? wait = null;
+            lock (_followSuspendGate)
+            {
+                if (!_followSuspended)
+                {
+                    return true;
+                }
+
+                wait = _followResumeSignal?.Task;
+            }
+
+            if (wait is null)
+            {
+                return true;
+            }
+
+            try
+            {
+                await wait.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+
+            if (_disposed || _followGaveUp)
+            {
+                return false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Re-opens the transcript after a suspension: one snapshot instead of replaying every event the run
+    /// produced while nobody was looking. A gap that the snapshot cannot bridge still falls back to the
+    /// normal <c>session/events</c> repair on the next subscribe.
+    /// </summary>
+    private async Task RefreshAfterSuspensionAsync(ISessionFollowClient follow, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var snapshot = await follow.OpenSessionAsync(SessionId, 0, cancellationToken).ConfigureAwait(false);
+            if (_disposed || cancellationToken.IsCancellationRequested || IsFollowAbandoned)
+            {
+                return;
+            }
+
+            Dispatcher.UIThread.Post(() => ApplyResyncSnapshot(snapshot));
+        }
+        catch (OperationCanceledException)
+        {
+            // Session closing / app leaving again: the regular path handles it.
+        }
+        catch (Exception ex)
+        {
+            // A failed refresh must not burn the retry budget: the stream re-subscribe below still repairs
+            // the gap through session/events.
+            System.Diagnostics.Debug.WriteLine($"[Session] {SessionId}: refresh after suspension failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>
     /// Keeps one <c>session/follow</c> consumer alive. A broken stream is retried at most
     /// <see cref="MaxFollowRetries"/> times, <see cref="FollowRetryInterval"/> apart; when the budget is
     /// exhausted the chat raises <see cref="FollowAbandoned"/> so the shell returns to the connect page
@@ -2164,6 +2343,10 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
     {
         while (!cancellationToken.IsCancellationRequested && !_disposed && !IsFollowAbandoned)
         {
+            if (!await WaitWhileFollowSuspendedAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return;
+            }
             // While the socket is down (or recovering) keep the 5 s retry gauge running: a retry that
             // blocks inside the transport waiting for a new connection generation would otherwise never
             // surface a failure, so the chat could wait for the supervisor far longer than the budget.
@@ -2174,11 +2357,25 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
 
             Exception? failure = null;
             var resynced = false;
+            var suspended = false;
+            // One pass' own source: the session lifetime token plus the suspension latch, so moving to the
+            // background ends the enumeration without touching the session.
+            using var passCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            lock (_followSuspendGate)
+            {
+                _followSuspendCts = passCts;
+                if (_followSuspended)
+                {
+                    try { passCts.Cancel(); } catch { /* ignored */ }
+                }
+            }
+
+            var passToken = passCts.Token;
             try
             {
                 await foreach (var record in follow
-                                   .FollowEventsAsync(SessionId, cancellationToken)
-                                   .WithCancellation(cancellationToken)
+                                   .FollowEventsAsync(SessionId, passToken)
+                                   .WithCancellation(passToken)
                                    .ConfigureAwait(false))
                 {
                     if (_disposed)
@@ -2190,7 +2387,7 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
                     Dispatcher.UIThread.Post(() => OnLiveEvent(record));
                 }
 
-                if (!cancellationToken.IsCancellationRequested)
+                if (!passToken.IsCancellationRequested)
                 {
                     // The channel completed without cancellation: the subscription is gone.
                     failure = new DshRemoteException(
@@ -2202,55 +2399,96 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
             {
                 return;
             }
+            catch (OperationCanceledException) when (IsFollowSuspended)
+            {
+                // Backgrounded: not a failure, so no retry is spent. The subscription slot is released by
+                // FollowEventsAsync' finally (which also persists the baseline) and the loop waits below.
+                suspended = true;
+            }
             catch (Exception ex) when (IsResyncException(ex))
             {
-                PostIfAlive(() => SetFollowStatus("消息缺口，正在补齐…", clearAfterMs: 10000));
-                try
+                if (IsFollowSuspended)
                 {
-                    var snapshot = await follow.OpenSessionAsync(SessionId, 0, cancellationToken)
-                        .ConfigureAwait(false);
-                    if (_disposed || cancellationToken.IsCancellationRequested || IsFollowAbandoned)
+                    // Backgrounded mid-repair: drop this pass and wait for the resume signal.
+                    suspended = true;
+                }
+                else
+                {
+                    PostIfAlive(() => SetFollowStatus("消息缺口，正在补齐…", clearAfterMs: 10000));
+                    try
+                    {
+                        var snapshot = await follow.OpenSessionAsync(SessionId, 0, cancellationToken)
+                            .ConfigureAwait(false);
+                        if (_disposed || cancellationToken.IsCancellationRequested || IsFollowAbandoned)
+                        {
+                            return;
+                        }
+
+                        // The resync itself succeeded, so the transport error budget starts over; a separate
+                        // streak counter stops a pathological "snapshot → gap → snapshot" server from looping
+                        // forever without ever delivering an event.
+                        ResetFollowRetryBudget();
+                        if (++_followResyncStreak > MaxFollowRetries)
+                        {
+                            AbandonFollow(
+                                $"实时订阅反复出现消息缺口（已尝试 {MaxFollowRetries} 次补齐）。请重新连接桌面。",
+                                showError: true);
+                            return;
+                        }
+
+                        Dispatcher.UIThread.Post(() => ApplyResyncSnapshot(snapshot));
+                        resynced = true;
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
                         return;
                     }
-
-                    // The resync itself succeeded, so the transport error budget starts over; a separate
-                    // streak counter stops a pathological "snapshot → gap → snapshot" server from looping
-                    // forever without ever delivering an event.
-                    ResetFollowRetryBudget();
-                    if (++_followResyncStreak > MaxFollowRetries)
+                    catch (OperationCanceledException resyncTimeout)
                     {
-                        AbandonFollow(
-                            $"实时订阅反复出现消息缺口（已尝试 {MaxFollowRetries} 次补齐）。请重新连接桌面。",
-                            showError: true);
-                        return;
+                        // A non-cancellation timeout (e.g. HttpClient.RequestTimeout) is a real failure.
+                        failure = resyncTimeout;
                     }
-
-                    Dispatcher.UIThread.Post(() => ApplyResyncSnapshot(snapshot));
-                    resynced = true;
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    return;
-                }
-                catch (OperationCanceledException resyncTimeout)
-                {
-                    // A non-cancellation timeout (e.g. HttpClient.RequestTimeout) is a real failure.
-                    failure = resyncTimeout;
-                }
-                catch (Exception resyncError)
-                {
-                    failure = resyncError;
+                    catch (Exception resyncError)
+                    {
+                        failure = resyncError;
+                    }
                 }
             }
             catch (Exception ex)
             {
                 failure = ex;
             }
+            finally
+            {
+                lock (_followSuspendGate)
+                {
+                    if (ReferenceEquals(_followSuspendCts, passCts))
+                    {
+                        _followSuspendCts = null;
+                    }
+                }
+            }
 
             if (cancellationToken.IsCancellationRequested || _disposed || IsFollowAbandoned)
             {
                 return;
+            }
+
+            if (suspended)
+            {
+                // The pass ended because the app went to the background. Wait (no retry spent) and, once
+                // back in the foreground, jump to the latest state with one snapshot instead of replaying
+                // every event the run produced while nobody was looking.
+                var suspendedMs = Environment.TickCount64 - _followSuspendedAtTick;
+                if (!await WaitWhileFollowSuspendedAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    return;
+                }
+
+                System.Diagnostics.Debug.WriteLine(
+                    $"[Session] {SessionId}: live subscription was paused {suspendedMs} ms; re-opening from the latest snapshot");
+                await RefreshAfterSuspensionAsync(follow, cancellationToken).ConfigureAwait(false);
+                continue;
             }
 
             if (resynced)
@@ -2588,6 +2826,7 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
             var state = await _client.GetStateAsync(SessionId, _cts.Token).ConfigureAwait(true);
             _cacheCursor = Math.Max(_cacheCursor, state.Cursor);
             ApplyRuntimeState(state);
+            MaybeRepairSilentGap(state);
         }
         catch (OperationCanceledException)
         {
@@ -2600,6 +2839,74 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
         {
             _refreshingState = false;
         }
+    }
+
+    /// <summary>
+    /// Catches a live subscription that is "connected but silent": the socket answers, the UI shows the
+    /// session as connected, yet the desktop's log cursor has moved past what this view-model has applied.
+    /// Before this check nothing compared the two, so a half-open stream could leave the transcript stale
+    /// indefinitely. One snapshot repairs it; the retry budget is not involved.
+    /// </summary>
+    private void MaybeRepairSilentGap(SessionRuntimeState state)
+    {
+        if (_disposed || IsFollowSuspended || IsFollowAbandoned || _follow is null || !_historyLoaded)
+        {
+            return;
+        }
+
+        // Only a *durable* gap counts: cursor 0 means the host has no log position to compare against.
+        if (state.Cursor <= 0 || _lastSeq <= 0 || state.Cursor <= _lastSeq)
+        {
+            _silentGapSince = 0;
+            return;
+        }
+
+        var behind = state.Cursor - _lastSeq;
+        if (behind < MinSilentGapEvents)
+        {
+            _silentGapSince = 0;
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        if (_silentGapSince == 0)
+        {
+            _silentGapSince = now;
+            return;
+        }
+
+        if (now - _silentGapSince < SilentGapGraceMs)
+        {
+            return;
+        }
+
+        _silentGapSince = 0;
+        if (Interlocked.CompareExchange(ref _silentGapRepairing, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var snapshot = await _follow!.OpenSessionAsync(SessionId, 0, _cts.Token).ConfigureAwait(false);
+                if (_disposed || _cts.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                Dispatcher.UIThread.Post(() => ApplyResyncSnapshot(snapshot));
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[Session] {SessionId}: silent-gap repair failed: {ex.Message}");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _silentGapRepairing, 0);
+            }
+        });
     }
 
     private void ApplyRuntimeState(SessionRuntimeState? state)
@@ -3089,8 +3396,36 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
         EnqueueLiveEvent(record);
     }
 
+    /// <summary>
+    /// Live events that arrived before the first history window was ready. They are replayed in order once
+    /// the window is loaded (they used to be dropped on the floor: the list was only ever cleared, so a
+    /// turn that started during the first paint never showed up until the next reload).
+    /// </summary>
+    private void DrainPendingEvents()
+    {
+        if (_pending.Count == 0)
+        {
+            return;
+        }
+
+        var pending = _pending.ToArray();
+        _pending.Clear();
+        foreach (var record in pending.OrderBy(record => record.Seq))
+        {
+            EnqueueLiveEvent(record);
+        }
+    }
+
     private void EnqueueLiveEvent(SessionEventRecord record)
     {
+        // A huge backlog is a symptom, not something worth rendering row by row: the transcript is about to
+        // be replaced by a snapshot anyway. Dropping the queue keeps the UI responsive and memory flat.
+        if (_liveQueue.Count >= LiveQueueMax)
+        {
+            _liveQueue.Clear();
+            _liveOverflowed = true;
+        }
+
         _liveQueue.Enqueue(record);
         if (_liveFlushTimer is null)
         {
@@ -3107,7 +3442,22 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
     private void FlushLiveEvents()
     {
         _liveFlushTimer?.Stop();
-        if (_disposed || _liveQueue.Count == 0)
+        if (_disposed)
+        {
+            return;
+        }
+
+        if (_liveOverflowed)
+        {
+            // The queue was dropped because the stream outran the UI. Applying the survivors would render a
+            // transcript with holes, so replace the window with one snapshot instead.
+            _liveOverflowed = false;
+            _liveQueue.Clear();
+            _ = ResyncAfterLiveOverflowAsync();
+            return;
+        }
+
+        if (_liveQueue.Count == 0)
         {
             return;
         }
@@ -3123,6 +3473,38 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
         if (_liveQueue.Count > 0 && _liveFlushTimer is not null && !_disposed)
         {
             _liveFlushTimer.Start();
+        }
+    }
+
+    /// <summary>
+    /// Replaces the visible window with a fresh snapshot after the live queue overflowed. This runs on the
+    /// UI thread (called from the flush timer) and must never throw into the dispatcher.
+    /// </summary>
+    private async Task ResyncAfterLiveOverflowAsync()
+    {
+        if (_follow is null || _disposed)
+        {
+            return;
+        }
+
+        try
+        {
+            SetFollowStatus("实时内容积压过多，正在同步最新状态…", clearAfterMs: 8000);
+            var snapshot = await _follow.OpenSessionAsync(SessionId, 0, _cts.Token).ConfigureAwait(true);
+            if (_disposed || _cts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            ApplyResyncSnapshot(snapshot);
+        }
+        catch (OperationCanceledException)
+        {
+            // Closing the chat cancels the resync; nothing to do.
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[Session] {SessionId}: live overflow resync failed: {ex.Message}");
         }
     }
 
@@ -5048,6 +5430,7 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
         // Persist any pending composer text before the view-model (and its 2 s flush timer) goes away.
         _drafts?.Flush();
         _disposed = true;
+        UnhookFollowForeground();
         _client.StateChanged -= OnClientStateChanged;
         _stateTimer.Stop();
         _revealTimer.Stop();
