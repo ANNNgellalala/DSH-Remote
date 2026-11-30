@@ -98,6 +98,131 @@
       <Border Classes="error-banner" IsVisible="{Binding HasError}">
         <TextBlock Text="{Binding ErrorMessage}" Classes="arc-caption" TextWrapping="Wrap" />
       </Border>
+
+      <!-- Cross-session pending inbox: approvals can be settled here, questions jump to their session. -->
+      <Border Classes="pending-inbox" IsVisible="{Binding HasPendingInbox}">
+        <StackPanel Spacing="6">
+          <Button Classes="tool-toggle"
+                  Command="{Binding TogglePendingInboxCommand}"
+                  HorizontalAlignment="Left">
+            <StackPanel Orientation="Horizontal" Spacing="6">
+              <TextBlock Text="{Binding PendingInboxChevron}"
+                         Classes="arc-caption"
+                         VerticalAlignment="Center" />
+              <TextBlock Text="{Binding PendingInboxHeaderText}"
+                         Classes="arc-label"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+          </Button>
+
+          <ScrollViewer MaxHeight="340"
+                        VerticalScrollBarVisibility="Auto"
+                        IsVisible="{Binding IsPendingInboxExpanded}">
+            <ItemsControl ItemsSource="{Binding Hub.PendingGroups}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate>
+                  <Border Classes="pending-group">
+                    <StackPanel Spacing="6">
+                      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                          <TextBlock Text="{Binding Session.Title}"
+                                     Classes="arc-label"
+                                     TextTrimming="CharacterEllipsis"
+                                     MaxLines="1"
+                                     VerticalAlignment="Center" />
+                          <acc:ArcBadge Content="{Binding Session.BadgeText}"
+                                        Tone="Neutral"
+                                        IsVisible="{Binding Session.HasBadge}" />
+                        </StackPanel>
+                        <TextBlock Grid.Column="1"
+                                   Text="{Binding WorkspaceText}"
+                                   Classes="arc-caption"
+                                   IsVisible="{Binding HasWorkspace}"
+                                   VerticalAlignment="Center" />
+                      </Grid>
+
+                      <ItemsControl ItemsSource="{Binding Approvals}">
+                        <ItemsControl.ItemTemplate>
+                          <DataTemplate>
+                            <Border Classes="pending-row">
+                              <StackPanel Spacing="4">
+                                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                  <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <acc:ArcBadge Content="待审批" Tone="Warning" Dot="True" />
+                                    <acc:ArcBadge Content="{Binding ToolName}" Tone="Neutral" />
+                                  </StackPanel>
+                                  <TextBlock Grid.Column="1"
+                                             Text="{Binding CountdownText}"
+                                             Classes="arc-caption"
+                                             VerticalAlignment="Center" />
+                                </Grid>
+                                <TextBlock Text="{Binding ReasonText}"
+                                           Classes="arc-caption"
+                                           TextWrapping="Wrap"
+                                           MaxLines="3"
+                                           TextTrimming="CharacterEllipsis" />
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                  <acc:ArcButton Content="允许一次"
+                                                 Variant="Primary"
+                                                 Size="Sm"
+                                                 Command="{Binding AllowCommand}"
+                                                 IsVisible="{Binding ShowButtons}" />
+                                  <acc:ArcButton Content="拒绝"
+                                                 Variant="Danger"
+                                                 Size="Sm"
+                                                 Command="{Binding DenyCommand}"
+                                                 IsVisible="{Binding ShowButtons}" />
+                                  <acc:ArcButton Content="打开"
+                                                 Variant="Ghost"
+                                                 Size="Sm"
+                                                 Command="{Binding OpenSessionCommand}" />
+                                </StackPanel>
+                              </StackPanel>
+                            </Border>
+                          </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                      </ItemsControl>
+
+                      <ItemsControl ItemsSource="{Binding Questions}">
+                        <ItemsControl.ItemTemplate>
+                          <DataTemplate>
+                            <Border Classes="pending-row">
+                              <StackPanel Spacing="4">
+                                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                  <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <acc:ArcBadge Content="待回答" Tone="Accent" Dot="True" />
+                                    <TextBlock Text="{Binding QuestionCountText}"
+                                               Classes="arc-caption"
+                                               VerticalAlignment="Center" />
+                                  </StackPanel>
+                                  <TextBlock Grid.Column="1"
+                                             Text="{Binding StatusText}"
+                                             Classes="arc-caption"
+                                             VerticalAlignment="Center" />
+                                </Grid>
+                                <TextBlock Text="{Binding FirstQuestionText}"
+                                           Classes="arc-caption"
+                                           TextWrapping="Wrap"
+                                           MaxLines="2" />
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                  <acc:ArcButton Content="去回答"
+                                                 Variant="Primary"
+                                                 Size="Sm"
+                                                 Command="{Binding OpenSessionCommand}" />
+                                </StackPanel>
+                              </StackPanel>
+                            </Border>
+                          </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                      </ItemsControl>
+                    </StackPanel>
+                  </Border>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </ScrollViewer>
+        </StackPanel>
+      </Border>
     </StackPanel>
 
     <!-- Sessions of the selected workspace + its archived bucket -->
@@ -131,12 +256,20 @@
                                TextTrimming="CharacterEllipsis"
                                MaxLines="1"
                                VerticalAlignment="Center" />
-                    <acc:ArcBadge Grid.Column="1"
-                                  Content="运行中"
-                                  Tone="Success"
-                                  Dot="True"
-                                  IsVisible="{Binding Running}"
-                                  Margin="8,0,0,0" />
+                    <StackPanel Grid.Column="1"
+                                Orientation="Horizontal"
+                                Spacing="4"
+                                Margin="8,0,0,0"
+                                VerticalAlignment="Center">
+                      <acc:ArcBadge Content="运行中"
+                                    Tone="Success"
+                                    Dot="True"
+                                    IsVisible="{Binding Running}" />
+                      <acc:ArcBadge Content="{Binding PendingText}"
+                                    Tone="Warning"
+                                    Dot="True"
+                                    IsVisible="{Binding HasPending}" />
+                    </StackPanel>
                     <TextBlock Grid.Row="1"
                                Text="{Binding CwdText}"
                                Classes="arc-caption"

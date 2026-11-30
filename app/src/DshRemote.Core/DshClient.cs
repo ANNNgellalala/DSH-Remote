@@ -96,8 +96,9 @@ public sealed class DshClientOptions
 /// the cookie, re-runs <c>/connect</c>, and reopens its streams (exponential backoff with jitter).
 /// </summary>
 public sealed partial class DshClient
-    : IDshClient, ISessionFollowClient, IInteractionClient, IWorkspaceClient, IImageClient, IHistoryPagingClient,
-      ISessionSummaryClient, ISessionBaselineClient, IModelClient
+    : IDshClient, ISessionFollowClient, IInteractionClient, IInteractionCancellationClient, IWorkspaceClient,
+      IImageClient, IHistoryPagingClient, ISessionSummaryClient, ISessionDetailClient, ISessionBaselineClient,
+      IModelClient
 {
     private static readonly TimeSpan MinReconnectPause = TimeSpan.FromMilliseconds(1);
 
@@ -567,11 +568,16 @@ public sealed partial class DshClient
 
     private async Task<JsonElement> CallAsync(string method, JsonElement args, CancellationToken cancellationToken)
     {
+        LaunchedConnection? connection = null;
         var generation = -1L;
         for (var attempt = 0; ; attempt++)
         {
-            LaunchedConnection connection;
-            (connection, generation) = await WaitForConnectionAsync(generation, cancellationToken).ConfigureAwait(false);
+            if (connection is null)
+            {
+                (connection, generation) = await WaitForConnectionAsync(generation, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
             var http = GetHttpClient();
             var body = RpcWire.BuildClientRequest(method, args, out var rpcId);
 
@@ -603,6 +609,8 @@ public sealed partial class DshClient
                         ex);
                 }
 
+                // Reuse the same connection: waiting for a newer generation here would block forever when the
+                // socket is healthy (the regression this test pins).
                 continue;
             }
 
@@ -619,6 +627,8 @@ public sealed partial class DshClient
                         throw new DshRemoteException(code, $"RPC '{method}' answered HTTP {(int)response.StatusCode} after reconnecting");
                     }
 
+                    // The cookie is bound to the aborted peer: the retry needs a fresh generation.
+                    connection = null;
                     continue;
                 }
 

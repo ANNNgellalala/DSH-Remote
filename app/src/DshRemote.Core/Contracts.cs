@@ -708,6 +708,17 @@ public interface IInteractionClient
         CancellationToken cancellationToken = default);
 }
 
+/// <summary>
+/// Optional interaction extension: reports requests settled elsewhere (the host sends a <c>cancel</c> frame
+/// after another answerer wins). Implemented by <c>DshClient</c>; older/fake clients simply do not implement
+/// it and the UI falls back to its own expiry.
+/// </summary>
+public interface IInteractionCancellationClient
+{
+    /// <summary>Raised with the waterfall <c>eventId</c> when the host cancels a pending request.</summary>
+    event EventHandler<string>? InteractionCancelled;
+}
+
 // ---- Windows ACL guard (relay-owned API) ---------------------------------------------------------
 
 /// <summary>One workspace root known to the desktop relay's admission guard.</summary>
@@ -895,6 +906,20 @@ public interface ISessionSummaryClient
     /// failures throw; every "this relay cannot serve the compact schema" outcome is a silent fallback.
     /// </summary>
     Task<SessionListSnapshot> ListSessionSummariesAsync(CancellationToken cancellationToken = default);
+}
+
+/// <summary>
+/// Optional single-session lookup used to attribute an interaction whose <c>agentId</c> is not in the visible
+/// session list (typically a subagent session hidden by the compact list). Implemented by <c>DshClient</c> on
+/// relay 0.6+; older relays return <c>null</c> and the caller falls back to a short id.
+/// </summary>
+public interface ISessionDetailClient
+{
+    /// <summary>
+    /// Reads one session row (including <c>parentSessionId</c>), or <c>null</c> when the relay/session is
+    /// unavailable. Never throws for a missing route; transport failures are logged and return <c>null</c>.
+    /// </summary>
+    Task<SessionSummary?> GetSessionSummaryAsync(string sessionId, CancellationToken cancellationToken = default);
 }
 
 /// <summary>

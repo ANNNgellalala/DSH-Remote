@@ -11,6 +11,7 @@ public sealed class SessionListViewModel : ObservableObject
     private readonly SessionSummary _summary;
     private readonly ICommand? _archiveCommand;
     private readonly ICommand? _unarchiveCommand;
+    private string _pendingText = string.Empty;
 
     public SessionListViewModel(
         SessionSummary summary,
@@ -63,6 +64,22 @@ public sealed class SessionListViewModel : ObservableObject
     public bool Running => _summary.Running;
 
     public bool IsIdle => !_summary.Running;
+
+    /// <summary>"待审批" / "待回答" / "待审批 · 待回答" while this session blocks on the user; empty otherwise.</summary>
+    public string PendingText => _pendingText;
+
+    public bool HasPending => _pendingText.Length > 0;
+
+    internal void UpdatePending(string text)
+    {
+        if (string.Equals(_pendingText, text, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _pendingText = text ?? string.Empty;
+        Raise(nameof(PendingText), nameof(HasPending));
+    }
 
     public bool AgentAvailable => _summary.AgentAvailable;
 

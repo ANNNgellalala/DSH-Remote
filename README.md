@@ -296,6 +296,7 @@ _work/                  沙箱构建/长截图探针临时目录（git 忽略）
 - [docs/vps-gateway.md](docs/vps-gateway.md)：VPS 网关部署与运维
 - [docs/traffic.md](docs/traffic.md)：手机流量优化（本地缓存 / 列表瘦身 / gzip / 图片缓存）与实测数据
 - [docs/session-copy.md](docs/session-copy.md)：会话内容复制（整条消息 / 选中文本）与 Arc/宿主的职责划分
+- [docs/interaction-session-scope.md](docs/interaction-session-scope.md)：审批/提问的会话归属与全局待处理入口（实现）
 - [relay/README.zh.md](relay/README.zh.md)：插件内部结构、配置、生命周期
 
 
@@ -926,6 +927,18 @@ pwsh -File scripts/upload-resource.ps1 -List
   <https://203.0.113.10:9443/__gateway/resources/dsh-remote/dshremote-1.8.5-45-arm64-release.apk>（下载页 <https://203.0.113.10:9443/__gateway/download>）。
   资源中心现保留 **1.8.5-45 / 1.8.3-43 / 1.8.2-42**，按 `keepVersions=3` 清理了 1.8.1-41。
 - 标准发布命令：`pwsh -File scripts/release-apk.ps1 -DisplayVersion 1.8.5 -VersionCode 45`。
+
+## 2026-12-01 审批/提问按会话归属 + 跨会话待处理收件箱
+
+- **现象**：在会话 B 里会弹出会话 A 的审批/提问卡，卡片只有工具名和理由，没有会话标识；用户容易把它当成 B 的请求，点「允许一次」实际批准的是 A 的工具调用。根因是 `InteractionHub.ActiveApproval/ActiveQuestion` 在本会话没有请求时兜底取「任意会话的第一个」，且卡片不渲染会话身份；列表页也没有任何待处理入口。
+- **方案**：`$events` 的 `agentId` 本来就是 sessionId，客户端按它把请求绑回所属会话：
+  - 聊天页只画**本会话**的卡（带会话标题/子代理徽标）；其他会话只显示「其他会话有 N 个待处理」窄条 +「查看」，不提供允许/拒绝按钮；
+  - 会话列表页新增跨工作区「待处理」收件箱：审批可就地允许/拒绝，提问一键跳转；会话行显示 `待审批/待回答` 徽标；
+  - 通知标题/正文带会话名，点按直达；子代理请求沿 `parentSessionId` 归到可见父会话；
+  - 桌面先应答时通过新增的 `InteractionCancelled` 事件立即撤卡（此前要等本地 2/5 分钟超时）；超时优先使用宿主 `expiresAt`。
+- **实现**：Core 新增 `IInteractionCancellationClient`、`ISessionDetailClient`（`/__relay/sessions/summary?sessionId=` 按需解析子代理父链）与统一的行解析；App 重写 `InteractionHub` 的按会话索引/收件箱、`InteractionSessionInfo` 归属解析、`ChatView`/`SessionsView` 三处 UI 与通知文案；同时修复 `CallAsync` 传输重试等待同一 generation 导致的死锁（该问题会让 `HttpTransportFailure_DoesNotAbortTheMuxSocket` 永久挂起）。
+- **验证**：Core 单测 **191/191**、App 单测 **117/117**（新增 `InteractionScopeTests` 11 条）；Desktop / Android（含 XAML 编译）构建 0 warning 0 error；桌面 demo `--demo-chat-approval` 无 binding 错误。未做真机双会话视觉验收，发布前按设计文档 §11.2 手测。
+- 设计、逐文件改动与验收清单：[docs/interaction-session-scope.md](docs/interaction-session-scope.md)。
 
 ## 许可证
 

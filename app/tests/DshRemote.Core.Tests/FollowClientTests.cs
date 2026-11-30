@@ -100,7 +100,9 @@ public sealed class FollowClientTests
         var request = openDocument.RootElement.GetProperty("payload").GetProperty("args").GetProperty("request");
         Assert.Equal("session-1", request.GetProperty("address").GetProperty("sessionId").GetString());
         Assert.Equal(4, request.GetProperty("maxMessages").GetInt32());
-        Assert.Equal(JsonValueKind.True, request.GetProperty("assistantStream").ValueKind);
+        // Token deltas are opt-in (DshClientOptions.AssistantStream); the default request must not ask for
+        // them, otherwise every run streams data this client never renders.
+        Assert.False(request.TryGetProperty("assistantStream", out _));
     }
 
     [Fact]

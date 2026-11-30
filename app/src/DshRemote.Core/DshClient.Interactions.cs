@@ -56,6 +56,9 @@ public sealed partial class DshClient
     }
 
     /// <inheritdoc />
+    public event EventHandler<string>? InteractionCancelled;
+
+    /// <inheritdoc />
     public async IAsyncEnumerable<DshApprovalRequest> ApprovalsAsync(
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
@@ -347,6 +350,11 @@ public sealed partial class DshClient
                         _pendingInteractions.Remove(cancelledId);
                         _cancelledInteractionIds.Add(cancelledId);
                     }
+
+                    // The host settles a request once the first answerer wins. Tell the UI so a card the
+                    // user is still looking at disappears immediately instead of waiting for a local
+                    // timeout (the previous behaviour).
+                    RaiseInteractionCancelled(cancelledId);
                 }
 
                 break;
@@ -438,6 +446,19 @@ public sealed partial class DshClient
         else if (question is not null)
         {
             questionsWriter?.TryWrite(question);
+        }
+    }
+
+    /// <summary>Notifies observers that the host cancelled a request; a handler must never break the pump.</summary>
+    private void RaiseInteractionCancelled(string requestId)
+    {
+        try
+        {
+            InteractionCancelled?.Invoke(this, requestId);
+        }
+        catch (Exception ex)
+        {
+            _options.Log?.Invoke($"$events cancel handler failed: {ex.Message}");
         }
     }
 

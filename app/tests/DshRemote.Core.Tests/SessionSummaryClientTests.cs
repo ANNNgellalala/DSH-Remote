@@ -138,6 +138,51 @@ public sealed class SessionSummaryClientTests
     }
 
     [Fact]
+    public async Task GetSessionSummaryAsync_ParsesRawDetailAndParent()
+    {
+        var handler = new RecordingHttpHandler
+        {
+            Responder = request =>
+            {
+                Assert.Equal("/__relay/sessions/summary", request.Uri.AbsolutePath);
+                Assert.Contains("sessionId=child-1", request.Uri.Query, StringComparison.Ordinal);
+                return RecordingHttpHandler.JsonResponse("""
+                {"ok":true,"schema":1,"item":{
+                  "sessionId":"child-1","updatedAt":5,"running":true,"parentSessionId":"parent-1",
+                  "origin":"subagent",
+                  "projections":{"values":{"title":"Child task","workingDirectory":"D:\\child",
+                    "sessionListMetadata":{"blank":false,"lastPromptAt":4}}}}}
+                """);
+            }
+        };
+        await using var client = await ConnectAsync(handler);
+
+        var summary = await client.GetSessionSummaryAsync("child-1");
+
+        Assert.NotNull(summary);
+        Assert.Equal("child-1", summary!.SessionId);
+        Assert.Equal("Child task", summary.Title);
+        Assert.Equal("D:\\child", summary.Cwd);
+        Assert.Equal("parent-1", summary.ParentSessionId);
+        Assert.Equal("subagent", summary.Origin);
+        Assert.True(summary.Running);
+        Assert.Equal(5, summary.UpdatedAt);
+        Assert.Equal(4, summary.LastPromptAt);
+    }
+
+    [Fact]
+    public async Task GetSessionSummaryAsync_ReturnsNullWhenRelayHasNoDetailRoute()
+    {
+        var handler = new RecordingHttpHandler
+        {
+            Responder = _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+        };
+        await using var client = await ConnectAsync(handler);
+
+        Assert.Null(await client.GetSessionSummaryAsync("session-1"));
+    }
+
+    [Fact]
     public async Task ListSessionSummariesAsync_MissingFieldsFallBackToDocumentedDefaults()
     {
         const string minimal = """

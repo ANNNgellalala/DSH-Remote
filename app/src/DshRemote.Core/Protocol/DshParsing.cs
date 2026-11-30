@@ -21,50 +21,66 @@ internal static class DshParsing
         var sessions = new List<SessionSummary>(items.GetArrayLength());
         foreach (var item in items.EnumerateArray())
         {
-            if (item.ValueKind != JsonValueKind.Object)
+            if (ParseSessionSummary(item) is { } summary)
             {
-                continue;
+                sessions.Add(summary);
             }
-
-            var sessionId = GetString(item, "sessionId");
-            if (string.IsNullOrWhiteSpace(sessionId))
-            {
-                continue;
-            }
-
-            var projections = TryGetObject(item, "projections");
-            var values = projections is { } p ? TryGetObject(p, "values") : null;
-
-            var title = values is { } v ? GetString(v, "title") : null;
-            var workingDirectory = values is { } v2 ? GetString(v2, "workingDirectory") : null;
-            var model = values is { } v3 ? GetStringFromPath(v3, "modelSelection", "lastUsed", "model")
-                          ?? GetStringFromPath(v3, "modelSelection", "next", "model")
-                          : null;
-            var modelSelection = TryReadModelSelection(values);
-            var metadata = values is { } v4 ? TryGetObject(v4, "sessionListMetadata") : null;
-
-            var updatedAt = GetInt64(item, "updatedAt") ?? 0;
-            var blank = GetBool(item, "blank")
-                        ?? (metadata is { } m ? GetBool(m, "blank") : null)
-                        ?? false;
-            var lastPromptAt = metadata is { } m2 ? GetInt64(m2, "lastPromptAt") : null;
-
-            sessions.Add(new SessionSummary(
-                SessionId: sessionId!,
-                Title: title,
-                Cwd: GetString(item, "cwd") ?? workingDirectory,
-                Model: model,
-                Running: GetBool(item, "running") ?? false,
-                AgentAvailable: GetBool(item, "agentAvailable") ?? false,
-                Blank: blank,
-                UpdatedAt: updatedAt,
-                LastPromptAt: lastPromptAt ?? updatedAt,
-                ParentSessionId: GetString(item, "parentSessionId"),
-                Origin: GetString(item, "origin"),
-                ModelSelection: modelSelection));
         }
 
         return sessions;
+    }
+
+    /// <summary>
+    /// Parses one session row. Tolerates both the official projection shape and the relay's compact row
+    /// (flat <c>title</c>/<c>model</c>/<c>lastPromptAt</c>), so the list, the compact endpoint and the
+    /// single-session detail lookup share one implementation.
+    /// </summary>
+    internal static SessionSummary? ParseSessionSummary(JsonElement item)
+    {
+        if (item.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        var sessionId = GetString(item, "sessionId");
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return null;
+        }
+
+        var projections = TryGetObject(item, "projections");
+        var values = projections is { } p ? TryGetObject(p, "values") : null;
+
+        var title = GetString(item, "title") ?? (values is { } v ? GetString(v, "title") : null);
+        var workingDirectory = values is { } v2 ? GetString(v2, "workingDirectory") : null;
+        var model = GetString(item, "model")
+                    ?? (values is { } v3
+                        ? GetStringFromPath(v3, "modelSelection", "lastUsed", "model")
+                          ?? GetStringFromPath(v3, "modelSelection", "next", "model")
+                        : null);
+        var modelSelection = TryReadModelSelection(values);
+        var metadata = values is { } v4 ? TryGetObject(v4, "sessionListMetadata") : null;
+
+        var updatedAt = GetInt64(item, "updatedAt") ?? 0;
+        var blank = GetBool(item, "blank")
+                    ?? (metadata is { } m ? GetBool(m, "blank") : null)
+                    ?? false;
+        var lastPromptAt = GetInt64(item, "lastPromptAt")
+                           ?? (metadata is { } m2 ? GetInt64(m2, "lastPromptAt") : null);
+
+        return new SessionSummary(
+            SessionId: sessionId!,
+            Title: title,
+            Cwd: GetString(item, "cwd") ?? workingDirectory,
+            Model: model,
+            Running: GetBool(item, "running") ?? false,
+            AgentAvailable: GetBool(item, "agentAvailable") ?? false,
+            Blank: blank,
+            UpdatedAt: updatedAt,
+            LastPromptAt: lastPromptAt ?? updatedAt,
+            ParentSessionId: GetString(item, "parentSessionId"),
+            Origin: GetString(item, "origin"),
+            ModelSelection: modelSelection);
     }
 
     /// <summary>Parses <c>session/events</c> → <c>{cursor,records:[{type:'event',event}],hasMore}</c>.</summary>

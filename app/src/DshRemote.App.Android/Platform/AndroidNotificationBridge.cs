@@ -22,8 +22,8 @@ internal sealed class AndroidNotificationBridge : INotificationBridge
     public void NotifyQuestionNeeded(string title, string body, string? sessionId)
         => Post(DshNotificationKind.Question, title, body, sessionId);
 
-    public void NotifyTurnFinished(string title, string body)
-        => Post(DshNotificationKind.TurnFinished, title, body, sessionId: null);
+    public void NotifyTurnFinished(string title, string body, string? sessionId)
+        => Post(DshNotificationKind.TurnFinished, title, body, sessionId);
 
     private void Post(DshNotificationKind kind, string title, string body, string? sessionId)
     {

@@ -161,35 +161,56 @@ public static class PlatformIntegration
 
     // ---- Notifications (only when the app is not visibly showing that session) --------------------
 
-    public static void NotifyApprovalNeeded(string toolName, string body, string? sessionId, bool sessionVisible)
+    public static void NotifyApprovalNeeded(
+        string toolName,
+        string sessionTitle,
+        string body,
+        string? sessionId,
+        bool sessionVisible)
     {
         if (IsAppForeground && sessionVisible)
         {
             return;
         }
 
-        NotificationBridge.NotifyApprovalNeeded("需要审批: " + toolName, body, sessionId);
+        var title = string.IsNullOrWhiteSpace(toolName) ? "需要审批" : "需要审批 · " + toolName;
+        NotificationBridge.NotifyApprovalNeeded(title, WithSession(sessionTitle, body), sessionId);
     }
 
-    public static void NotifyQuestionNeeded(string body, string? sessionId, bool sessionVisible)
+    public static void NotifyQuestionNeeded(
+        string sessionTitle,
+        string body,
+        string? sessionId,
+        bool sessionVisible)
     {
         if (IsAppForeground && sessionVisible)
         {
             return;
         }
 
-        NotificationBridge.NotifyQuestionNeeded("需要你的回答", body, sessionId);
+        NotificationBridge.NotifyQuestionNeeded("需要你的回答", WithSession(sessionTitle, body), sessionId);
     }
 
-    public static void NotifyTurnFinished(string sessionTitle, string body, bool sessionVisible)
+    public static void NotifyTurnFinished(
+        string sessionTitle,
+        string body,
+        string? sessionId,
+        bool sessionVisible)
     {
         if (IsAppForeground && sessionVisible)
         {
             return;
         }
 
-        NotificationBridge.NotifyTurnFinished(string.IsNullOrWhiteSpace(sessionTitle) ? "本轮已结束" : sessionTitle, body);
+        NotificationBridge.NotifyTurnFinished(
+            string.IsNullOrWhiteSpace(sessionTitle) ? "本轮已结束" : sessionTitle,
+            body,
+            sessionId);
     }
+
+    /// <summary>Prefixes the body with the owning session so a notification is never context-free.</summary>
+    private static string WithSession(string sessionTitle, string body)
+        => string.IsNullOrWhiteSpace(sessionTitle) ? body : $"「{sessionTitle}」{body}";
 
     // ---- Optional head extensions ----------------------------------------------------------------
 

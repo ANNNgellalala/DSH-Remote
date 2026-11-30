@@ -362,6 +362,40 @@
   </Style>
 
   <!-- Approval tray -->
+  <!-- Cross-session pending surfaces: a slim bar on the chat page and a grouped inbox on the list page. -->
+  <Style Selector="Border.cross-session-bar">
+    <Setter Property="Background" Value="{DynamicResource ArcSurfaceMuted}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource ArcAccent}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="12" />
+    <Setter Property="Padding" Value="10,8" />
+  </Style>
+
+  <Style Selector="Border.pending-inbox">
+    <Setter Property="Background" Value="{DynamicResource ArcWarningSubtle}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource ArcWarning}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="14" />
+    <Setter Property="Padding" Value="10,8" />
+  </Style>
+
+  <Style Selector="Border.pending-group">
+    <Setter Property="Background" Value="{DynamicResource ArcSurface}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource ArcBorderSubtle}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="12" />
+    <Setter Property="Padding" Value="10,8" />
+  </Style>
+
+  <Style Selector="Border.pending-row">
+    <Setter Property="Background" Value="{DynamicResource ArcSurfaceMuted}" />
+    <Setter Property="BorderBrush" Value="{DynamicResource ArcBorderSubtle}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="10" />
+    <Setter Property="Padding" Value="8,6" />
+    <Setter Property="Margin" Value="0,4,0,0" />
+  </Style>
+
   <Style Selector="Border.approval-card">
     <Setter Property="Background" Value="{DynamicResource ArcWarningSubtle}" />
     <Setter Property="BorderBrush" Value="{DynamicResource ArcWarning}" />

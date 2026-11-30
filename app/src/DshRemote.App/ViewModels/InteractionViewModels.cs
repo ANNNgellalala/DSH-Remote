@@ -97,32 +97,53 @@ public sealed class ApprovalViewModel : ObservableObject
 {
     private readonly InteractionHub _hub;
     private readonly DshApprovalRequest _request;
+    private InteractionSessionInfo _session;
     private bool _isSubmitting;
     private bool _isSubmitted;
     private bool _isExpired;
     private string _statusText = "等待你的决定";
 
-    public ApprovalViewModel(DshApprovalRequest request, InteractionHub hub)
+    public ApprovalViewModel(DshApprovalRequest request, InteractionHub hub, InteractionSessionInfo session)
     {
         _hub = hub;
         _request = request;
+        _session = session;
         ReceivedAt = DateTimeOffset.Now;
         AllowCommand = new AsyncRelayCommand(() => RespondAsync(DshApprovalOutcome.AllowedOnce));
         DenyCommand = new AsyncRelayCommand(() => RespondAsync(DshApprovalOutcome.Rejected));
+        OpenSessionCommand = new AsyncRelayCommand(() => _hub.OpenSessionAsync(_session.DisplaySessionId));
     }
 
     public string RequestId => _request.RequestId;
 
     public string SessionId => _request.SessionId;
 
+    /// <summary>The waterfall <c>agentId</c>; a subagent keeps its own id even when displayed under a parent.</summary>
+    public string OwnerSessionId => _session.OwnerSessionId;
+
+    public InteractionSessionInfo Session => _session;
+
+    public string SessionTitle => _session.Title;
+
+    public string SessionBadgeText => _session.BadgeText;
+
+    public bool HasSessionBadge => _session.HasBadge;
+
+    public string WorkspaceText => _session.WorkspaceTitle ?? string.Empty;
+
+    public bool HasWorkspace => _session.HasWorkspace;
+
     public string ToolName => string.IsNullOrWhiteSpace(_request.ToolName) ? "工具" : _request.ToolName;
+
+    /// <summary>Screen-reader label; the card is always rendered in its own session, so the title matters.</summary>
+    public string AccessibilityLabel => $"来自会话 {SessionTitle} 的审批请求，工具 {ToolName}";
 
     public string? CallId => _request.CallId;
 
     public DateTimeOffset ReceivedAt { get; }
 
-    /// <summary>Local timeout guard; host requests carry no reliable expiry in M0 data.</summary>
-    public DateTimeOffset ExpiresAt => ReceivedAt.AddMinutes(2);
+    /// <summary>Host-provided expiry when present, otherwise a conservative local guard.</summary>
+    public DateTimeOffset ExpiresAt => _request.ExpiresAt ?? ReceivedAt.AddMinutes(10);
 
     public string ReasonText
     {
@@ -219,10 +240,39 @@ public sealed class ApprovalViewModel : ObservableObject
 
     public ICommand DenyCommand { get; }
 
+    /// <summary>Opens the session this approval belongs to (or its parent when it is a subagent).</summary>
+    public ICommand OpenSessionCommand { get; }
+
+    internal void UpdateSession(InteractionSessionInfo session)
+    {
+        if (_session == session)
+        {
+            return;
+        }
+
+        _session = session;
+        Raise(
+            nameof(OwnerSessionId),
+            nameof(Session),
+            nameof(SessionTitle),
+            nameof(SessionBadgeText),
+            nameof(HasSessionBadge),
+            nameof(WorkspaceText),
+            nameof(HasWorkspace),
+            nameof(AccessibilityLabel));
+    }
+
     internal void MarkExpired()
     {
         IsExpired = true;
         StatusText = "已失效";
+    }
+
+    /// <summary>The host settled the request elsewhere (desktop answered first).</summary>
+    internal void MarkCancelled()
+    {
+        IsExpired = true;
+        StatusText = "已在桌面处理";
     }
 
     internal void SetStatus(string status) => StatusText = status;
@@ -353,13 +403,17 @@ public sealed class QuestionItemViewModel : ObservableObject
 public sealed class QuestionViewModel : ObservableObject
 {
     private readonly InteractionHub _hub;
+    private readonly DshQuestionRequest _request;
+    private InteractionSessionInfo _session;
     private bool _isSubmitting;
     private bool _isSubmitted;
     private string _statusText = "等待你的回答";
 
-    public QuestionViewModel(DshQuestionRequest request, InteractionHub hub)
+    public QuestionViewModel(DshQuestionRequest request, InteractionHub hub, InteractionSessionInfo session)
     {
         _hub = hub;
+        _request = request;
+        _session = session;
         RequestId = request.RequestId;
         SessionId = request.SessionId;
         ReceivedAt = DateTimeOffset.Now;
@@ -367,15 +421,38 @@ public sealed class QuestionViewModel : ObservableObject
             request.Questions.Select(question => new QuestionItemViewModel(question)));
         SubmitCommand = new AsyncRelayCommand(SubmitAsync);
         CancelCommand = new AsyncRelayCommand(CancelAsync);
+        OpenSessionCommand = new AsyncRelayCommand(() => _hub.OpenSessionAsync(_session.DisplaySessionId));
     }
 
     public string RequestId { get; }
 
     public string SessionId { get; }
 
+    public string OwnerSessionId => _session.OwnerSessionId;
+
+    public InteractionSessionInfo Session => _session;
+
+    public string SessionTitle => _session.Title;
+
+    public string SessionBadgeText => _session.BadgeText;
+
+    public bool HasSessionBadge => _session.HasBadge;
+
+    public string WorkspaceText => _session.WorkspaceTitle ?? string.Empty;
+
+    public bool HasWorkspace => _session.HasWorkspace;
+
     public DateTimeOffset ReceivedAt { get; }
 
-    public DateTimeOffset ExpiresAt => ReceivedAt.AddMinutes(5);
+    /// <summary>Host-provided expiry when present, otherwise a conservative local guard.</summary>
+    public DateTimeOffset ExpiresAt => _request.ExpiresAt ?? ReceivedAt.AddMinutes(30);
+
+    public string QuestionCountText => Items.Count == 1 ? "1 个问题" : $"{Items.Count} 个问题";
+
+    public string FirstQuestionText => Items.Count > 0 ? Items[0].Text : "Agent 有问题需要你回答";
+
+    /// <summary>Screen-reader label; the card is always rendered in its own session, so the title matters.</summary>
+    public string AccessibilityLabel => $"来自会话 {SessionTitle} 的提问，{QuestionCountText}";
 
     public ObservableCollection<QuestionItemViewModel> Items { get; }
 
@@ -419,10 +496,39 @@ public sealed class QuestionViewModel : ObservableObject
 
     public ICommand CancelCommand { get; }
 
+    /// <summary>Opens the session this batch belongs to (or its parent when it is a subagent).</summary>
+    public ICommand OpenSessionCommand { get; }
+
+    internal void UpdateSession(InteractionSessionInfo session)
+    {
+        if (_session == session)
+        {
+            return;
+        }
+
+        _session = session;
+        Raise(
+            nameof(OwnerSessionId),
+            nameof(Session),
+            nameof(SessionTitle),
+            nameof(SessionBadgeText),
+            nameof(HasSessionBadge),
+            nameof(WorkspaceText),
+            nameof(HasWorkspace),
+            nameof(AccessibilityLabel));
+    }
+
     internal void MarkExpired()
     {
         IsSubmitted = true;
         StatusText = "已失效";
+    }
+
+    /// <summary>The host settled the request elsewhere (desktop answered first).</summary>
+    internal void MarkCancelled()
+    {
+        IsSubmitted = true;
+        StatusText = "已在桌面处理";
     }
 
     internal void SetStatus(string status) => StatusText = status;

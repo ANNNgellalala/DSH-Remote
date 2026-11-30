@@ -35,6 +35,17 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private readonly HashSet<string> _sessionsWithSentPrompt = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string?> _workspaceIdBySessionId = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// Every row the host listed, including subagent rows hidden from the phone list. Interaction attribution
+    /// uses this to map a subagent's <c>agentId</c> to its visible parent.
+    /// </summary>
+    private readonly Dictionary<string, SessionSummary> _allSessionsById = new(StringComparer.Ordinal);
+
+    /// <summary>Workspace title per session id (null for the ungrouped bucket), for the inbox row.</summary>
+    private readonly Dictionary<string, string?> _workspaceTitleBySessionId = new(StringComparer.Ordinal);
+
+    private bool _isPendingInboxExpanded = true;
+
     /// <summary>Unsent composer text per session, shared across chat switches (see <see cref="SessionDraftStore"/>).</summary>
     private readonly SessionDraftStore _drafts = new();
     private SessionCacheStore? _cacheStore;
@@ -74,20 +85,30 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         CloseDesktopsCommand = new AsyncRelayCommand(CloseDesktopsAsync);
         OpenSettingsCommand = new RelayCommand(OpenSettings);
         CloseSettingsCommand = new RelayCommand(CloseSettings);
-        _hub.InteractionStateChanged += (_, _) =>
-            Raise(nameof(HasPendingInteractions), nameof(PendingInteractionText));
+        _hub.InteractionStateChanged += (_, _) => OnPendingStateChanged();
+        _hub.PendingChanged += (_, _) => RefreshPendingBadges();
+        _hub.OpenSessionRequested = OpenSessionByIdAsync;
+        _hub.ShowPendingInboxRequested = ShowPendingInboxAsync;
         _hub.ApprovalReceived += (_, approval) =>
         {
             var visible = Page == AppPage.Chat &&
-                          string.Equals(CurrentSession?.SessionId, approval.SessionId, StringComparison.Ordinal);
-            PlatformIntegration.NotifyApprovalNeeded(approval.ToolName, approval.ReasonText, approval.SessionId, visible);
+                          string.Equals(CurrentSession?.SessionId, approval.Session.DisplaySessionId, StringComparison.Ordinal);
+            PlatformIntegration.NotifyApprovalNeeded(
+                approval.ToolName,
+                approval.SessionTitle,
+                approval.ReasonText,
+                approval.Session.DisplaySessionId,
+                visible);
         };
         _hub.QuestionReceived += (_, question) =>
         {
             var visible = Page == AppPage.Chat &&
-                          string.Equals(CurrentSession?.SessionId, question.SessionId, StringComparison.Ordinal);
-            var body = question.Items.Count > 0 ? question.Items[0].Text : "Agent 有问题需要你回答";
-            PlatformIntegration.NotifyQuestionNeeded(body, question.SessionId, visible);
+                          string.Equals(CurrentSession?.SessionId, question.Session.DisplaySessionId, StringComparison.Ordinal);
+            PlatformIntegration.NotifyQuestionNeeded(
+                question.SessionTitle,
+                question.FirstQuestionText,
+                question.Session.DisplaySessionId,
+                visible);
         };
 
         ConnectCommand = new AsyncRelayCommand(() => ConnectAsync(demo: false));
@@ -108,6 +129,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             parameter is WorkspaceGroupViewModel group ? CreateSessionInGroupAsync(group) : Task.CompletedTask);
         ToastCommand = new RelayCommand(() => ToastText = string.Empty);
         ToggleArchivedCommand = new RelayCommand(() => IsArchivedExpanded = !IsArchivedExpanded);
+        TogglePendingInboxCommand = new RelayCommand(() => IsPendingInboxExpanded = !IsPendingInboxExpanded);
 
         StatusText = Settings.HasDesktopName ? "上次配对已保存 · 未连接" : "未连接";
 
@@ -257,7 +279,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         Page = target;
     }
 
-    /// <summary>Opens a session requested by a notification tap (refreshes the list if needed).</summary>
+    /// <summary>Opens a session requested by a notification tap or the pending inbox (refreshes the list if needed).</summary>
     public async Task OpenSessionByIdAsync(string sessionId)
     {
         if (string.IsNullOrWhiteSpace(sessionId) || _disposed || _client is null || !IsConnected)
@@ -265,13 +287,31 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             return;
         }
 
-        var item = Sessions.FirstOrDefault(session =>
-            string.Equals(session.SessionId, sessionId, StringComparison.Ordinal));
+        var item = FindSessionItem(sessionId);
         if (item is null)
         {
             await LoadSessionsAsync().ConfigureAwait(true);
-            item = Sessions.FirstOrDefault(session =>
-                string.Equals(session.SessionId, sessionId, StringComparison.Ordinal));
+            item = FindSessionItem(sessionId);
+        }
+
+        // A subagent notification/pending row opens its visible parent: the phone hides subagent sessions
+        // and the host rejects direct child reads (session/agent-busy).
+        if (item is null &&
+            _allSessionsById.TryGetValue(sessionId, out var hidden) &&
+            !string.IsNullOrWhiteSpace(hidden.ParentSessionId))
+        {
+            var parentId = hidden.ParentSessionId!;
+            item = FindSessionItem(parentId);
+            if (item is null)
+            {
+                await LoadSessionsAsync().ConfigureAwait(true);
+                item = FindSessionItem(parentId);
+            }
+
+            if (item is not null)
+            {
+                ShowToast("已打开子代理所属的父会话");
+            }
         }
 
         if (item is null)
@@ -283,7 +323,53 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             return;
         }
 
+        SelectWorkspaceForSession(item.SessionId);
         await OpenSessionAsync(item).ConfigureAwait(true);
+    }
+
+    private SessionListViewModel? FindSessionItem(string sessionId)
+        => Sessions.FirstOrDefault(session =>
+            string.Equals(session.SessionId, sessionId, StringComparison.Ordinal));
+
+    /// <summary>Keeps the workspace picker consistent with the session a notification/inbox opened.</summary>
+    private void SelectWorkspaceForSession(string sessionId)
+    {
+        var workspaceId = _workspaceIdBySessionId.GetValueOrDefault(sessionId);
+        var group = WorkspaceGroups.FirstOrDefault(item =>
+                        string.Equals(item.WorkspaceId, workspaceId, StringComparison.Ordinal))
+                    ?? WorkspaceGroups.FirstOrDefault(item => item.IsUngrouped);
+        if (group is not null && !ReferenceEquals(group, SelectedWorkspaceGroup))
+        {
+            SelectedWorkspaceGroup = group;
+        }
+    }
+
+    private Task ShowPendingInboxAsync()
+    {
+        Page = AppPage.Sessions;
+        IsPendingInboxExpanded = true;
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Refreshes the header numbers/inbox and the per-row pending badges after a hub change.</summary>
+    private void OnPendingStateChanged()
+    {
+        RefreshPendingBadges();
+        Raise(
+            nameof(HasPendingInteractions),
+            nameof(PendingInteractionText),
+            nameof(HasPendingInbox),
+            nameof(PendingInboxHeaderText),
+            nameof(PendingInboxChevron),
+            nameof(SessionsSummary));
+    }
+
+    private void RefreshPendingBadges()
+    {
+        foreach (var session in Sessions)
+        {
+            session.UpdatePending(_hub.PendingSummaryFor(session.SessionId));
+        }
     }
 
     /// <summary>System back navigation: closes the settings page, is consumed on the chat page, and is
@@ -543,6 +629,34 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public bool HasPendingInteractions => _hub.HasPendingInteractions;
 
     public string PendingInteractionText => _hub.PendingBadgeText;
+
+    /// <summary>True when the session-list page should render the pending inbox section.</summary>
+    public bool HasPendingInbox => _hub.HasPendingInteractions;
+
+    public bool IsPendingInboxExpanded
+    {
+        get => _isPendingInboxExpanded;
+        set
+        {
+            if (SetProperty(ref _isPendingInboxExpanded, value))
+            {
+                OnPropertyChanged(nameof(PendingInboxChevron));
+            }
+        }
+    }
+
+    public string PendingInboxChevron => IsPendingInboxExpanded ? "▾" : "▸";
+
+    public string PendingInboxHeaderText
+    {
+        get
+        {
+            var count = _hub.PendingApprovalCount + _hub.PendingQuestionCount;
+            return count > 0 ? $"待处理（{count}）" : "待处理";
+        }
+    }
+
+    public ICommand TogglePendingInboxCommand { get; }
 
     /// <summary>False on narrow phones: the session rows drop the model column (set by SessionsView).</summary>
     public bool ShowSessionModel
@@ -806,9 +920,19 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             }
 
             var running = sessions.Count(session => session.Running);
-            return running > 0
-                ? $"{sessions.Count} 个会话 · {running} 个运行中"
-                : $"{sessions.Count} 个会话";
+            var pending = _hub.PendingApprovalCount + _hub.PendingQuestionCount;
+            var parts = new List<string> { $"{sessions.Count} 个会话" };
+            if (running > 0)
+            {
+                parts.Add($"{running} 个运行中");
+            }
+
+            if (pending > 0)
+            {
+                parts.Add($"{pending} 个待处理");
+            }
+
+            return string.Join(" · ", parts);
         }
     }
 
@@ -1030,6 +1154,14 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         Sessions.Clear();
         _hiddenSubagentSessionIds.Clear();
 
+        // Keep every row (including subagents the phone hides) for interaction attribution: a subagent
+        // approval carries its own agentId and must resolve to the visible parent.
+        _allSessionsById.Clear();
+        foreach (var summary in sessions)
+        {
+            _allSessionsById[summary.SessionId] = summary;
+        }
+
         // Subagent (child) sessions appear in the raw list but are only openable from their parent, so
         // they are hidden from the phone list and excluded from the counts. The compact relay endpoint
         // already dropped them; this loop then only sees top-level rows.
@@ -1154,6 +1286,27 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 }
             }
 
+            // Workspace titles for the pending inbox (including archived rows that are not in a group).
+            _workspaceTitleBySessionId.Clear();
+            if (workspaceState is not null)
+            {
+                foreach (var workspace in workspaceState.Workspaces)
+                {
+                    foreach (var sessionId in workspace.SessionIds)
+                    {
+                        _workspaceTitleBySessionId[sessionId] = workspace.Title;
+                    }
+                }
+            }
+
+            foreach (var group in groups)
+            {
+                foreach (var item in group.Sessions)
+                {
+                    _workspaceTitleBySessionId[item.SessionId] = group.IsUngrouped ? null : group.Title;
+                }
+            }
+
             _archivedWorkspaceGroup = null;
             WorkspaceGroups.Clear();
             WorkspaceChoices.Clear();
@@ -1179,6 +1332,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                                    : 0)
                                .FirstOrDefault();
             SelectedWorkspaceGroup = selected;
+            _hub.UpdateSessionCatalog(_allSessionsById, _workspaceTitleBySessionId);
+            RefreshPendingBadges();
 
             Raise(
                 nameof(HasSessions),
@@ -1562,6 +1717,11 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _hiddenSubagentSessionIds.Clear();
         _archivedSessionIds.Clear();
         _sessionsWithSentPrompt.Clear();
+        _allSessionsById.Clear();
+        _workspaceTitleBySessionId.Clear();
+        _hub.UpdateSessionCatalog(
+            new Dictionary<string, SessionSummary>(StringComparer.Ordinal),
+            new Dictionary<string, string?>(StringComparer.Ordinal));
         _ = Profiles.MarkDisconnectedAsync();
         Raise(
             nameof(HasSessions),

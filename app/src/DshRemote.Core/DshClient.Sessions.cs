@@ -59,6 +59,105 @@ public sealed partial class DshClient
             TotalCount: items.Count);
     }
 
+    /// <inheritdoc />
+    public async Task<SessionSummary?> GetSessionSummaryAsync(
+        string sessionId,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return null;
+        }
+
+        LaunchedConnection? connection = null;
+        try
+        {
+            (connection, _) = await WaitForConnectionAsync(-1, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or DshRemoteException
+                                       or InvalidOperationException or ObjectDisposedException)
+        {
+            _options.Log?.Invoke($"session detail: no connection for '{sessionId}': {ex.Message}");
+            return null;
+        }
+
+        var pairing = Pairing;
+        if (pairing is null)
+        {
+            return null;
+        }
+
+        var http = GetHttpClient();
+        var uri = new Uri(connection.BaseUri, SessionSummaryPath + "?sessionId=" + Uri.EscapeDataString(sessionId));
+        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+        request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + pairing.Token);
+        request.Headers.TryAddWithoutValidation("Cookie", connection.CookieHeader);
+        request.Headers.TryAddWithoutValidation("Accept", "application/json");
+
+        HttpResponseMessage response;
+        try
+        {
+            response = await http.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or ObjectDisposedException)
+        {
+            _options.Log?.Invoke($"session detail: transport failed for '{sessionId}': {ex.Message}");
+            return null;
+        }
+
+        using (response)
+        {
+            if (!response.IsSuccessStatusCode)
+            {
+                // 404 = old relay without the compact route, or a session the host no longer lists.
+                _options.Log?.Invoke($"session detail: '{sessionId}' answered HTTP {(int)response.StatusCode}");
+                return null;
+            }
+
+            string text;
+            try
+            {
+                text = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or IOException)
+            {
+                _options.Log?.Invoke($"session detail: body read failed for '{sessionId}': {ex.Message}");
+                return null;
+            }
+
+            return ParseSessionDetail(text);
+        }
+    }
+
+    /// <summary>Parses the relay's single-session envelope (<c>{ok,item}</c>); null on any unexpected shape.</summary>
+    private SessionSummary? ParseSessionDetail(string text)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(text);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            if (root.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.False)
+            {
+                return null;
+            }
+
+            return root.TryGetProperty("item", out var item)
+                ? DshParsing.ParseSessionSummary(item)
+                : null;
+        }
+        catch (JsonException ex)
+        {
+            _options.Log?.Invoke($"session detail: payload could not be parsed ({ex.Message})");
+            return null;
+        }
+    }
+
     /// <summary>Seeds the follow baseline from the App's local cache (never regresses an existing baseline).</summary>
     public void SeedFollowBaseline(string sessionId, long lastSeq, long cursor)
     {
@@ -198,31 +297,12 @@ public sealed partial class DshClient
             var items = new List<SessionSummary>(itemsElement.GetArrayLength());
             foreach (var item in itemsElement.EnumerateArray())
             {
-                if (item.ValueKind != JsonValueKind.Object)
+                // One tolerant row parser serves the compact row and the official projection shape, which
+                // is also what the single-session detail route returns.
+                if (DshParsing.ParseSessionSummary(item) is { } summary)
                 {
-                    continue;
+                    items.Add(summary);
                 }
-
-                var sessionId = DshParsing.GetString(item, "sessionId");
-                if (string.IsNullOrWhiteSpace(sessionId))
-                {
-                    continue;
-                }
-
-                // Unknown fields are ignored and every known field is optional: a missing boolean is false,
-                // a missing number is 0 and a missing string is null.
-                items.Add(new SessionSummary(
-                    SessionId: sessionId!,
-                    Title: DshParsing.GetString(item, "title"),
-                    Cwd: DshParsing.GetString(item, "cwd"),
-                    Model: DshParsing.GetString(item, "model"),
-                    Running: DshParsing.GetBool(item, "running") ?? false,
-                    AgentAvailable: DshParsing.GetBool(item, "agentAvailable") ?? false,
-                    Blank: DshParsing.GetBool(item, "blank") ?? false,
-                    UpdatedAt: DshParsing.GetInt64(item, "updatedAt") ?? 0,
-                    LastPromptAt: DshParsing.GetInt64(item, "lastPromptAt") ?? 0,
-                    ParentSessionId: DshParsing.GetString(item, "parentSessionId"),
-                    Origin: DshParsing.GetString(item, "origin")));
             }
 
             var counts = DshParsing.TryGetObject(root, "counts");

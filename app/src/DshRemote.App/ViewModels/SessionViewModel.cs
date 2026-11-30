@@ -249,6 +249,8 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
         Settings = settings;
         _title = summary.Title ?? string.Empty;
         BackCommand = backCommand;
+        OpenOtherPendingCommand = new AsyncRelayCommand(() => Hub.OpenElsewhereAsync(SessionId));
+        Hub.PendingChanged += OnHubPendingChanged;
         SendCommand = new AsyncRelayCommand(SendAsync);
         StopCommand = new AsyncRelayCommand(StopAsync);
         LoadOlderCommand = new AsyncRelayCommand(LoadOlderAsync);
@@ -292,6 +294,52 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
     public SessionSummary Summary => _summary;
 
     public InteractionHub Hub { get; }
+
+    /// <summary>This session's pending approval, or null. Never another session's request.</summary>
+    public ApprovalViewModel? PendingApproval => Hub.ApprovalFor(SessionId);
+
+    /// <summary>This session's pending question batch, or null.</summary>
+    public QuestionViewModel? PendingQuestion => Hub.QuestionFor(SessionId);
+
+    public bool HasPendingApproval => PendingApproval is not null;
+
+    public bool HasPendingQuestion => PendingQuestion is not null;
+
+    public bool HasPendingInteraction => HasPendingApproval || HasPendingQuestion;
+
+    /// <summary>How many requests this session is currently blocking on (approvals + question batches).</summary>
+    public int PendingInteractionCount => Hub.PendingCountFor(SessionId);
+
+    public bool HasAdditionalPending => PendingInteractionCount > 1;
+
+    public string AdditionalPendingText => PendingInteractionCount > 1
+        ? $"还有 {PendingInteractionCount - 1} 个待处理"
+        : string.Empty;
+
+    /// <summary>Pending requests that belong to other sessions (shown as a slim cross-session bar).</summary>
+    public int OtherPendingCount => Hub.PendingElsewhereCount(SessionId);
+
+    public bool HasOtherPending => OtherPendingCount > 0;
+
+    public string OtherPendingText => Hub.DescribeElsewhere(SessionId);
+
+    public ICommand OpenOtherPendingCommand { get; }
+
+    private void OnHubPendingChanged(object? sender, EventArgs e)
+    {
+        Raise(
+            nameof(PendingApproval),
+            nameof(PendingQuestion),
+            nameof(HasPendingApproval),
+            nameof(HasPendingQuestion),
+            nameof(HasPendingInteraction),
+            nameof(PendingInteractionCount),
+            nameof(HasAdditionalPending),
+            nameof(AdditionalPendingText),
+            nameof(OtherPendingCount),
+            nameof(HasOtherPending),
+            nameof(OtherPendingText));
+    }
 
     /// <summary>Global settings (composer mode etc.), shared with the shell.</summary>
     public SettingsViewModel Settings { get; }
@@ -4222,6 +4270,7 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
                     Services.PlatformIntegration.NotifyTurnFinished(
                         Title,
                         "本轮运行已结束，点按查看结果。",
+                        SessionId,
                         Hub.ActiveSessionId == SessionId);
                 }
 
@@ -5431,6 +5480,7 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
         _drafts?.Flush();
         _disposed = true;
         UnhookFollowForeground();
+        Hub.PendingChanged -= OnHubPendingChanged;
         _client.StateChanged -= OnClientStateChanged;
         _stateTimer.Stop();
         _revealTimer.Stop();

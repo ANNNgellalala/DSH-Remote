@@ -15,8 +15,8 @@ public interface INotificationBridge
     /// <summary>The agent asked the user a question.</summary>
     void NotifyQuestionNeeded(string title, string body, string? sessionId);
 
-    /// <summary>A turn finished while the app was in the background.</summary>
-    void NotifyTurnFinished(string title, string body);
+    /// <summary>A turn finished while the app was in the background (tapping should open the session).</summary>
+    void NotifyTurnFinished(string title, string body, string? sessionId);
 }
 
 /// <summary>
@@ -42,9 +42,9 @@ public static class NotificationBridge
         Safe(bridge => bridge.NotifyQuestionNeeded(title ?? string.Empty, body ?? string.Empty, sessionId));
     }
 
-    public static void NotifyTurnFinished(string title, string body)
+    public static void NotifyTurnFinished(string title, string body, string? sessionId = null)
     {
-        Safe(bridge => bridge.NotifyTurnFinished(title ?? string.Empty, body ?? string.Empty));
+        Safe(bridge => bridge.NotifyTurnFinished(title ?? string.Empty, body ?? string.Empty, sessionId));
     }
 
     private static void Safe(Action<INotificationBridge> action)

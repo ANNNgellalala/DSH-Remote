@@ -1063,7 +1063,7 @@ public class MainActivity : AvaloniaMainActivity
                 NotificationBridge.NotifyQuestionNeeded("需要回答", "选择继续方式：继续 / 停止（诊断通知）", sessionId);
                 break;
             default:
-                NotificationBridge.NotifyTurnFinished("任务完成", "回合已结束（诊断通知）");
+                NotificationBridge.NotifyTurnFinished("任务完成", "回合已结束（诊断通知）", sessionId);
                 break;
         }
 

@@ -308,6 +308,8 @@ public sealed class InteractionTests
         await client.ConnectAsync(Pairing);
 
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var cancelled = new List<string>();
+        client.InteractionCancelled += (_, requestId) => cancelled.Add(requestId);
         var enumerator = client.ApprovalsAsync(timeout.Token).GetAsyncEnumerator(timeout.Token);
         try
         {
@@ -321,6 +323,8 @@ public sealed class InteractionTests
 
             // The desktop answered first: a cancel frame settles the request on this client too.
             socket.Push(Item(socket, """{"type":"cancel","eventId":"event-approval-1"}"""));
+            await WaitUntilAsync(() => cancelled.Count == 1);
+            Assert.Equal("event-approval-1", cancelled[0]);
             socket.Push(Item(socket, """
             {"type":"waterfall","event":"approval/request","eventId":"event-approval-2","agentId":"session-4",
              "request":{"toolName":"write","reason":"second"}}
