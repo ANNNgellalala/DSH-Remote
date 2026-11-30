@@ -297,6 +297,8 @@ _work/                  沙箱构建/长截图探针临时目录（git 忽略）
 - [docs/traffic.md](docs/traffic.md)：手机流量优化（本地缓存 / 列表瘦身 / gzip / 图片缓存）与实测数据
 - [docs/session-copy.md](docs/session-copy.md)：会话内容复制（整条消息 / 选中文本）与 Arc/宿主的职责划分
 - [docs/interaction-session-scope.md](docs/interaction-session-scope.md)：审批/提问的会话归属与全局待处理入口（实现）
+- [docs/session-states.md](docs/session-states.md)：会话状态与「完成未读」判定（状态机 / 已读水位 / 持久化 / 验收）
+- [docs/session-states-ui.md](docs/session-states-ui.md)：会话状态的 UI 方案与草图（四通道、零行高成本、像素验收）
 - [relay/README.zh.md](relay/README.zh.md)：插件内部结构、配置、生命周期
 
 
