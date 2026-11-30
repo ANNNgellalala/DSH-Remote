@@ -109,7 +109,12 @@ export function loadConfig (pkgRoot) {
     // with the tunnel record.
     offlineTtlMs: envInt('OFFLINE_TTL_MS', 30 * 60_000),
     // One HTTP stream through the connector must finish within this window.
-    httpTimeoutMs: envInt('HTTP_TIMEOUT_MS', 120_000),
+    // Node closes a request whose body has not arrived within this window. The
+    // 300 s default silently killed every large resource upload from a domestic
+    // uplink (a 35 MiB APK at 0.5 Mbit/s needs ~10 min); the client saw "server
+    // closed abruptly" or a bare timeout, and the operator was pushed towards
+    // scp-ing over the published file, which serves a half-written APK.
+    requestTimeoutMs: envInt('REQUEST_TIMEOUT_MS', 1_800_000),
     // Desktop-side connector must accept a ws-open within this window.
     wsOpenTimeoutMs: envInt('WS_OPEN_TIMEOUT_MS', 20_000),
     // Request bodies are carried base64 inside one JSON frame in v1.

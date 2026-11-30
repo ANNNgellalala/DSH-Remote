@@ -76,7 +76,12 @@ param(
   [ValidateSet('https', 'http')]
   [string]$Scheme = 'https',
   [string]$EnvFile = '/etc/dsh-remote/gateway.env',
-  [int]$TimeoutSec = 300,
+  # 0 = derive from the payload size. A fixed 300 s silently failed any APK above ~30 MiB on a
+  # domestic uplink (0.4-1 Mbit/s), and the workaround (scp over the published file) made the
+  # download URL serve a half-written APK for minutes -> phones installed a truncated file and
+  # reported "安装包没有签名文件". Sizing the timeout keeps publishing on the gateway's atomic
+  # temp-file + rename path.
+  [int]$TimeoutSec = 0,
   [switch]$SkipVerify
 )
 
@@ -231,6 +236,11 @@ try {
   if ($Name -match '[\\/]') { Fail "文件名不能包含路径分隔符：$Name" }
 
   $item = Get-Item -LiteralPath $File
+  # Size-aware timeout: assume a pessimistic 20 KB/s uplink, with a 300 s floor and 1 h ceiling.
+  if ($TimeoutSec -le 0) {
+    $TimeoutSec = [int][Math]::Min(3600, [Math]::Max(300, [Math]::Ceiling($item.Length / 20000)))
+    Write-Info "timeout    : ${TimeoutSec}s (auto from $($item.Length) bytes)"
+  }
   $localHash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
   $token = Resolve-UploadToken
   $encoded = [uri]::EscapeDataString($Name)

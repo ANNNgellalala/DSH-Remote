@@ -142,6 +142,7 @@ VPS 上只**新增**了 9443/tcp 与 `/opt/dsh-remote`、`/etc/dsh-remote`；原
 | `MAX_WS_MESSAGE_BYTES` | `16MiB` | 单条 WS 消息上限 |
 | `MAX_FRAME_BYTES` | `64MiB` | 隧道单帧上限 |
 | `MAX_STREAMS_PER_TUNNEL` | `256` | 单桌面并发流上限 |
+| `REQUEST_TIMEOUT_MS` | `1800000` | 整个请求（头+体）的接收预算。Node 默认 300 s，会在慢上行时**中途掐断大 APK 上传**（客户端只看到 `server closed abruptly`）；按“最大上传 ÷ 最慢上行”留足余量 |
 | `PHONE_BUFFER_PAUSE_BYTES` | `2MiB` | 单条手机 WS 积压超过即发 `ws-pause` |
 | `PHONE_BUFFER_RESUME_BYTES` | `512KiB` | 积压降到此值以下恢复 |
 | `PHONE_BUFFER_HARD_CAP_BYTES` | `8MiB` | 隧道级硬顶：超过直接暂停读连接器 socket |

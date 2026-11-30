@@ -1245,7 +1245,10 @@ server.on('clientError', (error, socket) => {
 })
 server.keepAliveTimeout = 72_000
 server.headersTimeout = 75_000
-server.requestTimeout = 300_000
+// Whole-request budget (headers + body). Must exceed the largest legitimate
+// upload on the slowest uplink, otherwise Node aborts the socket mid-upload and
+// the client only sees "server closed abruptly".
+server.requestTimeout = config.requestTimeoutMs
 
 const watchdog = setInterval(() => {
   const now = Date.now()
