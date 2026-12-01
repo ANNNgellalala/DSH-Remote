@@ -144,6 +144,78 @@ public sealed class SessionStateProjectionTests : IDisposable
         Assert.True(Row(second, sessionId).IsUnread);
     }
 
+    [Fact]
+    public async Task UnreadSession_OpensOnItsNewestTurn()
+    {
+        await using var vm = await CreateConnectedAsync();
+        SeedUnread(vm, IdleSessionId);
+        await RefreshAsync(vm);
+
+        await OpenAsync(vm, IdleSessionId);
+
+        // The landing decision is taken before MarkSessionRead, i.e. while the session is still unread
+        // (docs/session-landing.md). Losing that ordering would silently put the reader at the bottom.
+        Assert.NotNull(vm.CurrentSession);
+        Assert.Equal(ReadingLandingMode.NewestTurn, vm.CurrentSession!.Landing.Mode);
+    }
+
+    [Fact]
+    public async Task ReadSessionWithASavedPosition_ResumesThere()
+    {
+        await using var vm = await CreateConnectedAsync();
+        await RefreshAsync(vm);
+        SeedAnchor(vm, IdleSessionId, new ReadingAnchor(ReadingAnchorKind.Seq, 7, 96));
+
+        await OpenAsync(vm, IdleSessionId);
+
+        Assert.NotNull(vm.CurrentSession);
+        Assert.Equal(ReadingLandingMode.Resume, vm.CurrentSession!.Landing.Mode);
+        Assert.Equal(ReadingAnchorKind.Seq, vm.CurrentSession!.Landing.Anchor.Kind);
+        Assert.Equal(7, vm.CurrentSession!.Landing.Anchor.Value);
+        Assert.Equal(96, vm.CurrentSession!.Landing.Anchor.Offset);
+    }
+
+    [Fact]
+    public async Task ReportingAReadingPosition_PersistsItAcrossARestart()
+    {
+        await using (var first = await CreateConnectedAsync())
+        {
+            await RefreshAsync(first);
+            var session = await OpenAsync(first, IdleSessionId);
+            session.SetReadingAnchor(new ReadingAnchor(ReadingAnchorKind.Turn, 3, 40));
+            AttentionStore(first)?.Save();
+        }
+
+        await using var second = await CreateConnectedAsync();
+        var restored = AttentionStore(second)?.Get(IdleSessionId)?.GetAnchor();
+
+        Assert.NotNull(restored);
+        Assert.Equal(ReadingAnchorKind.Turn, restored!.Value.Kind);
+        Assert.Equal(3, restored.Value.Value);
+        Assert.Equal(40, restored.Value.Offset);
+    }
+
+    [Fact]
+    public async Task NewestTurnAnchor_ResolvesAgainstTheRealProjection()
+    {
+        await using var vm = await CreateConnectedAsync();
+        await RefreshAsync(vm);
+        var session = await OpenAsync(vm, IdleSessionId);
+
+        // The anchor must name the last fold of the real (folded) timeline, and resolving it must return that
+        // very block — otherwise a landing would silently fall back to another turn.
+        var anchor = ReadingLanding.NewestTurnAnchor(session.Timeline);
+        Assert.True(anchor.IsUsable);
+        Assert.Equal(ReadingAnchorKind.Turn, anchor.Kind);
+
+        var newestFoldIndex = session.Timeline
+            .Select((block, index) => (block, index))
+            .Last(pair => pair.block is ChatTurnViewModel)
+            .index;
+        Assert.Equal(((ChatTurnViewModel)session.Timeline[newestFoldIndex]).Turn, anchor.Value);
+        Assert.Equal(newestFoldIndex, ReadingLanding.IndexOf(session.Timeline, anchor));
+    }
+
     // ---- Helpers -----------------------------------------------------------------------------------
 
     private static SessionListViewModel Row(MainViewModel vm, string sessionId)
@@ -172,6 +244,33 @@ public sealed class SessionStateProjectionTests : IDisposable
         }
 
         store!.Put(sessionId, record);
+    }
+
+    /// <summary>Seeds a saved reading position on an otherwise read session (watermark at the current content).</summary>
+    private static void SeedAnchor(MainViewModel vm, string sessionId, ReadingAnchor anchor)
+    {
+        var store = AttentionStore(vm);
+        Assert.NotNull(store);
+        var summary = Row(vm, sessionId).Summary;
+        var record = store!.Get(sessionId) ?? new SessionAttentionRecord
+        {
+            FirstSeenAt = 1,
+            LastSeenUpdatedAt = summary.UpdatedAt,
+            LastSeenRunning = summary.Running
+        };
+
+        // Read up to the newest content, so the only thing left to decide is the saved position.
+        record.LastReadUpdatedAt = summary.UpdatedAt;
+        record.LastSeenUpdatedAt = summary.UpdatedAt;
+        record.LastSeenRunning = summary.Running;
+        record.SetAnchor(anchor);
+        store.Put(sessionId, record);
+    }
+
+    private static async Task<SessionViewModel> OpenAsync(MainViewModel vm, string sessionId)
+    {
+        await InvokeAsync(vm, "OpenSessionAsync", Row(vm, sessionId));
+        return vm.CurrentSession ?? throw new InvalidOperationException("session did not open");
     }
 
     private static SessionAttentionStore? AttentionStore(MainViewModel vm)

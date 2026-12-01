@@ -277,7 +277,7 @@
                      HorizontalAlignment="Center" />
         </StackPanel>
 
-        <ItemsControl ItemsSource="{Binding Timeline}">
+        <ItemsControl x:Name="TimelineList" ItemsSource="{Binding Timeline}">
           <ItemsControl.DataTemplates>
             <DataTemplate DataType="vm:ChatMessageViewModel">
               <Grid Margin="0,0,0,10" HorizontalAlignment="{Binding Alignment}">
@@ -566,6 +566,22 @@
                    IsVisible="{Binding HasHiddenEvents}" />
       </StackPanel>
     </ScrollViewer>
+
+    <!-- Back to the live tail. Opening an unread session lands on the last answer (docs/session-landing.md),
+         and an interrupted reading position resumes mid-history, so there has to be an explicit way back to
+         the newest output: it appears once the viewport is more than half a screen away from the bottom. -->
+    <acc:ArcButton x:Name="JumpToLatestButton"
+                   Grid.Row="2"
+                   Content="↓ 最新"
+                   Variant="Primary"
+                   Size="Sm"
+                   Compact="True"
+                   ZIndex="9"
+                   IsVisible="False"
+                   VerticalAlignment="Bottom"
+                   HorizontalAlignment="Right"
+                   Margin="0,0,12,8"
+                   Click="OnJumpToLatestClick" />
 
     <!-- Text selection: Avalonia's SelectableTextBlock has no touch copy affordance (no long-press menu,
          no keyboard on the phone), so a selection in any transcript text block raises this small bar.

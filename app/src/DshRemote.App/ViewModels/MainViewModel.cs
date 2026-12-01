@@ -51,6 +51,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private SessionCacheStore? _cacheStore;
     private bool _isShowingCachedSessions;
     private SessionAttentionStore? _attention;
+    private DispatcherTimer? _anchorSaveTimer;
     private bool _isUnreadOnly;
     private bool _foregroundHooked;
     private DispatcherTimer? _listPollTimer;
@@ -61,6 +62,13 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private WorkspaceGroupViewModel? _archivedWorkspaceGroup;
     private WorkspaceGroupViewModel? _selectedWorkspaceGroup;
     private string? _selectedWorkspaceId;
+
+    /// <summary>
+    /// A session a notification asked for before the connection was up (cold start). The tap cannot be
+    /// honoured yet — there is no list to resolve the session or its workspace — so it is replayed once
+    /// <see cref="ConnectAsync"/> has loaded the list instead of being dropped.
+    /// </summary>
+    private string? _pendingOpenSessionId;
     private bool _isArchivedExpanded = false;
     private string _toastText = string.Empty;
     private int _toastVersion;
@@ -301,9 +309,18 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     {
         if (string.IsNullOrWhiteSpace(sessionId) || _disposed || _client is null || !IsConnected)
         {
+            // A tap delivered before the connection is up (cold start) has nothing to open against and
+            // no workspace list to switch with. Remember it; ConnectAsync replays it, so the tap still
+            // ends in the session's own workspace rather than in whatever workspace the app restored.
+            if (!string.IsNullOrWhiteSpace(sessionId) && !_disposed)
+            {
+                _pendingOpenSessionId = sessionId;
+            }
+
             return;
         }
 
+        _pendingOpenSessionId = null;
         var item = FindSessionItem(sessionId);
         if (item is null)
         {
@@ -340,7 +357,6 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             return;
         }
 
-        SelectWorkspaceForSession(item.SessionId);
         await OpenSessionAsync(item).ConfigureAwait(true);
     }
 
@@ -348,13 +364,25 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         => Sessions.FirstOrDefault(session =>
             string.Equals(session.SessionId, sessionId, StringComparison.Ordinal));
 
-    /// <summary>Keeps the workspace picker consistent with the session a notification/inbox opened.</summary>
+    /// <summary>
+    /// Commits the workspace of the session being opened, exactly as picking it in the picker would:
+    /// the selection, its persisted <see cref="SettingsViewModel.LastWorkspaceId"/> and the rebuilt list
+    /// all move together, so returning from the chat lands on the session's own workspace.
+    /// </summary>
+    /// <remarks>
+    /// An unattributed session (a cached row, or a host that does not report workspaces) does not move
+    /// the picker: "switch like a normal pick" means a workspace the user could have picked, never a
+    /// guessed bucket.
+    /// </remarks>
     private void SelectWorkspaceForSession(string sessionId)
     {
-        var workspaceId = _workspaceIdBySessionId.GetValueOrDefault(sessionId);
+        if (!_workspaceIdBySessionId.TryGetValue(sessionId, out var workspaceId))
+        {
+            return;
+        }
+
         var group = WorkspaceGroups.FirstOrDefault(item =>
-                        string.Equals(item.WorkspaceId, workspaceId, StringComparison.Ordinal))
-                    ?? WorkspaceGroups.FirstOrDefault(item => item.IsUngrouped);
+            string.Equals(item.WorkspaceId, workspaceId, StringComparison.Ordinal));
         if (group is not null && !ReferenceEquals(group, SelectedWorkspaceGroup))
         {
             SelectedWorkspaceGroup = group;
@@ -1142,6 +1170,15 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             }
 
             Page = AppPage.Sessions;
+
+            // A notification tap that arrived while the connection was still coming up opens now, with
+            // the list ready to resolve the session and its workspace. Clearing first keeps a failed
+            // open from looping back into the queue.
+            if (_pendingOpenSessionId is { } pendingSession)
+            {
+                _pendingOpenSessionId = null;
+                await OpenSessionByIdAsync(pendingSession).ConfigureAwait(true);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -1635,6 +1672,36 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         MarkSessionRead(session.SessionId, e.ServerTime);
     }
 
+    /// <summary>
+    /// Persists the chat page's reading position. The page reports it whenever a scroll settles, so the value
+    /// is already current when the user leaves (no dependence on teardown ordering). Writes are debounced:
+    /// a long scroll only ever persists the position it stopped at.
+    /// </summary>
+    private void OnSessionReadingAnchorObserved(object? sender, ReadingAnchor anchor)
+    {
+        if (sender is not SessionViewModel session || _attention is null || _disposed)
+        {
+            return;
+        }
+
+        // Only the session on screen owns the position; a late report from a closing chat is still valid
+        // (it is that session's own record), so no CurrentSession check.
+        _attention.Get(session.SessionId)?.SetAnchor(anchor);
+
+        if (_anchorSaveTimer is null)
+        {
+            _anchorSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+            _anchorSaveTimer.Tick += (_, _) =>
+            {
+                _anchorSaveTimer!.Stop();
+                _attention?.Save();
+            };
+        }
+
+        _anchorSaveTimer.Stop();
+        _anchorSaveTimer.Start();
+    }
+
     private void OnAppForegroundChanged(bool foreground)
     {
         if (_disposed)
@@ -1646,7 +1713,15 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         // network work. (Desktop heads never raise this: they are always treated as visible.)
         UpdateListPolling();
 
-        if (!foreground || !IsConnected || _client is null)
+        if (!foreground)
+        {
+            // The chat page subscribes to the same event and reports its last position there; posting the
+            // flush runs after that report, so a backgrounded app does not lose the reading position.
+            Dispatcher.UIThread.Post(() => _attention?.Save(), DispatcherPriority.Background);
+            return;
+        }
+
+        if (!IsConnected || _client is null)
         {
             return;
         }
@@ -1964,12 +2039,36 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 return;
             }
 
-            session = new SessionViewModel(_client, item.Summary, BackToListCommand, _hub, Settings, _cacheStore, _drafts);
+            // Decide the landing before MarkSessionRead below: that call moves the watermark, and after it
+            // this session is no longer "unread" (docs/session-landing.md).
+            var attention = _attention?.Get(item.SessionId);
+            var landing = ReadingLanding.Decide(
+                SessionAttention.Evaluate(item.Summary, attention, _hub.PendingCountFor(item.SessionId) > 0),
+                item.Summary.Running,
+                attention?.GetAnchor() ?? ReadingAnchor.None);
+
+            session = new SessionViewModel(
+                _client, item.Summary, BackToListCommand, _hub, Settings, _cacheStore, _drafts, landing);
             session.FollowAbandoned += OnSessionFollowAbandoned;
             session.PromptSent += OnSessionPromptSent;
             session.TurnEnded += OnSessionTurnEnded;
+            session.ReadingAnchorObserved += OnSessionReadingAnchorObserved;
             CurrentSession = session;
             _hub.ActiveSessionId = item.SessionId;
+
+            // Every entry point — list row, cross-workspace unread view, notification tap, pending
+            // inbox — commits the session's workspace here, exactly like picking it in the picker. The
+            // switch happens only once the session exists, so a refused open leaves the list where it
+            // was. No back stack and no return affordance: coming back lands in the session's own
+            // workspace, and the previous one is one picker tap away.
+            SelectWorkspaceForSession(item.SessionId);
+
+            // Acting on a row ends the "what did I miss" view: leaving its cross-workspace filter on
+            // would hide the switch and return the user to a list that belongs to no workspace.
+            if (_isUnreadOnly)
+            {
+                IsUnreadOnly = false;
+            }
 
             Page = AppPage.Chat;
 
@@ -2019,6 +2118,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         session.FollowAbandoned -= OnSessionFollowAbandoned;
         session.PromptSent -= OnSessionPromptSent;
         session.TurnEnded -= OnSessionTurnEnded;
+        session.ReadingAnchorObserved -= OnSessionReadingAnchorObserved;
         try
         {
             await session.DisposeAsync().ConfigureAwait(false);
@@ -2130,6 +2230,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         WorkspaceGroups.Clear();
         WorkspaceChoices.Clear();
         SelectedWorkspaceGroup = null;
+        _pendingOpenSessionId = null;
         _hiddenSubagentSessionIds.Clear();
         _archivedSessionIds.Clear();
         _sessionsWithSentPrompt.Clear();
@@ -2333,6 +2434,11 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
         _disposed = true;
         PlatformServices.AppForegroundChanged -= OnAppForegroundChanged;
+        if (_anchorSaveTimer is not null)
+        {
+            _anchorSaveTimer.Stop();
+            _anchorSaveTimer = null;
+        }
         if (_listPollTimer is not null)
         {
             _listPollTimer.Stop();

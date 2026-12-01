@@ -54,9 +54,41 @@ public sealed class SessionAttentionRecord
     /// <summary>"completed" or "error" for <see cref="LastTurnEndAt"/>; null when unknown.</summary>
     public string? LastTurnEndKind { get; set; }
 
+    /// <summary>
+    /// Where the transcript was left last time (<see cref="ReadingLanding"/>): the block identity
+    /// (<see cref="ReadingAnchorKind"/>) and how far the viewport was scrolled into it. <see cref="ReadingAnchorKind.None"/>
+    /// when this session was never scrolled (or the position could not be captured).
+    /// </summary>
+    public ReadingAnchorKind AnchorKind { get; set; }
+
+    /// <summary>Turn number or event seq for <see cref="AnchorKind"/>; 0 when unset.</summary>
+    public long AnchorValue { get; set; }
+
+    /// <summary>Signed pixels from the anchor block's top to the viewport top (see <see cref="ReadingAnchor"/>).</summary>
+    public double AnchorOffset { get; set; }
+
     /// <summary>Unknown fields written by a newer build survive a round-trip through this one.</summary>
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? Extra { get; set; }
+
+    /// <summary>The saved reading position, or <see cref="ReadingAnchor.None"/>.</summary>
+    public ReadingAnchor GetAnchor() => AnchorKind == ReadingAnchorKind.None
+        ? ReadingAnchor.None
+        : new ReadingAnchor(AnchorKind, AnchorValue, AnchorOffset);
+
+    /// <summary>Records a reading position; a no-op for an unusable one so a capture failure cannot erase
+    /// the previous position.</summary>
+    public void SetAnchor(ReadingAnchor anchor)
+    {
+        if (!anchor.IsUsable)
+        {
+            return;
+        }
+
+        AnchorKind = anchor.Kind;
+        AnchorValue = anchor.Value;
+        AnchorOffset = anchor.Offset;
+    }
 
     internal SessionAttentionRecord Clone() => new()
     {
@@ -67,6 +99,9 @@ public sealed class SessionAttentionRecord
         LastSeenUpdatedAt = LastSeenUpdatedAt,
         LastTurnEndAt = LastTurnEndAt,
         LastTurnEndKind = LastTurnEndKind,
+        AnchorKind = AnchorKind,
+        AnchorValue = AnchorValue,
+        AnchorOffset = AnchorOffset,
         Extra = Extra
     };
 }

@@ -38,6 +38,23 @@ public partial class ChatView : UserControl
     private bool _autoScrollPosted;
     private double _lastTrackedExtent = -1;
 
+    // ---- Landing: where the transcript opens (docs/session-landing.md) ---------------------------
+    private LandingPlan _landing;
+    private DispatcherTimer? _landingTimer;
+    private DispatcherTimer? _landingWatchdog;
+    private DispatcherTimer? _anchorCaptureTimer;
+    private Control? _landingContainer;
+    private int _landingIndex = -1;
+    private double _landingAnchorOffset;
+    private double _landingLastExtent = -1;
+    private DateTime _landingDeadline;
+    private int _landingStablePasses;
+    private int _landingRetries;
+    private bool _landingActive;
+    private bool _landingReadAhead;
+    private bool _landingStarted;
+    private readonly Dictionary<object, int> _timelineIndex = new();
+
     // ---- Copy (message row / selected text) ----------------------------------------------------
     private SelectableTextBlock? _selectedBlock;
     private string _selectedText = string.Empty;
@@ -61,6 +78,18 @@ public partial class ChatView : UserControl
             OnTranscriptPointerReleased,
             RoutingStrategies.Bubble,
             handledEventsToo: true);
+        // A touch on the transcript while a landing is still settling means the reader took over: stop
+        // correcting the offset instead of fighting their scroll (tunnel, so a child handling it cannot hide it).
+        MessagesScroll.AddHandler(
+            InputElement.PointerPressedEvent,
+            OnTranscriptPointerPressed,
+            RoutingStrategies.Tunnel,
+            handledEventsToo: true);
+        MessagesScroll.AddHandler(
+            InputElement.PointerWheelChangedEvent,
+            OnTranscriptPointerWheel,
+            RoutingStrategies.Tunnel,
+            handledEventsToo: true);
         // Tunnel so Enter is intercepted before TextBox inserts a newline (AcceptsReturn=true).
         // Soft keyboards (Android/iOS) are exempt: their newline key must insert a line break, not send.
         // The IME only keeps its keyboard open for that because both composer TextBoxes declare
@@ -81,18 +110,37 @@ public partial class ChatView : UserControl
     {
         base.OnAttachedToVisualTree(e);
         AttachTopLevel();
+
+        // A DataContext can arrive before the view is in a tree (the page is built, then mounted). Landing
+        // needs measurable containers, so a start that happened too early is retried here — once.
+        if (!_landingStarted)
+        {
+            StartLanding();
+        }
+        else if (!_landing.IsTail && !_landingActive && _landingIndex < 0)
+        {
+            PostLanding();
+        }
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
+        // Capture while the tree is still measurable: this is the last chance to record where the reader is.
+        SaveReadingAnchor();
         base.OnDetachedFromVisualTree(e);
         DiagnosticsLog.Trace("chat: detach");
         MessagesScroll.LayoutUpdated -= OnMessagesLayoutUpdated;
+        SyncPlatformSubscriptions(attach: false);
+        _landingTimer?.Stop();
+        _landingWatchdog?.Stop();
+        _anchorCaptureTimer?.Stop();
         if (_session is not null)
         {
             _session.Messages.CollectionChanged -= OnTranscriptChanged;
             _session.TranscriptUpdated -= OnTranscriptUpdated;
             _session.OlderPageInserted -= OnOlderPageInserted;
+            _session.FirstWindowLoaded -= OnFirstWindowLoaded;
+            _session.Timeline.CollectionChanged -= OnTimelineChanged;
             _session.PropertyChanged -= OnSessionPropertyChanged;
             _session.ImagePicker = null;
             _session = null;
@@ -118,30 +166,62 @@ public partial class ChatView : UserControl
         {
             CopyToast.IsVisible = false;
         }
+    }
 
+    /// <summary>
+    /// Platform subscriptions are attached per visual-tree lifetime, not once per construction: the same view
+    /// instance can be detached and re-attached when the page changes.
+    /// </summary>
+    private void SyncPlatformSubscriptions(bool attach)
+    {
         PlatformServices.LayoutInsetsChanged -= OnPlatformLayoutInsetsChanged;
+        PlatformServices.AppForegroundChanged -= OnAppForegroundChangedForReading;
+        if (!attach)
+        {
+            return;
+        }
+
+        PlatformServices.LayoutInsetsChanged += OnPlatformLayoutInsetsChanged;
+        PlatformServices.AppForegroundChanged += OnAppForegroundChangedForReading;
+    }
+
+    private void OnAppForegroundChangedForReading(bool foreground)
+    {
+        // Going to the background freezes the app: record the position before Android can stop the process.
+        if (!foreground)
+        {
+            SaveReadingAnchor();
+        }
     }
 
     private void Attach()
     {
         if (_session is not null)
         {
+            // Switching sessions inside this view: remember where the previous one was left.
+            SaveReadingAnchor();
             _session.Messages.CollectionChanged -= OnTranscriptChanged;
             _session.TranscriptUpdated -= OnTranscriptUpdated;
             _session.OlderPageInserted -= OnOlderPageInserted;
+            _session.FirstWindowLoaded -= OnFirstWindowLoaded;
+            _session.Timeline.CollectionChanged -= OnTimelineChanged;
             _session.PropertyChanged -= OnSessionPropertyChanged;
             _session.ImagePicker = null;
         }
 
         _session = DataContext as SessionViewModel;
+        _landingStarted = false;
         if (_session is not null)
         {
             DiagnosticsLog.Trace($"chat: attach session={_session.SessionId}");
             _session.Messages.CollectionChanged += OnTranscriptChanged;
             _session.TranscriptUpdated += OnTranscriptUpdated;
             _session.OlderPageInserted += OnOlderPageInserted;
+            _session.FirstWindowLoaded += OnFirstWindowLoaded;
+            _session.Timeline.CollectionChanged += OnTimelineChanged;
             _session.PropertyChanged += OnSessionPropertyChanged;
             _session.ImagePicker = PickImageAsync;
+            RebuildTimelineIndex();
         }
 
         // Markdown bodies grow as the PuraMarkdown.UI engine returns frames; follow the tail when the user is
@@ -155,7 +235,7 @@ public partial class ChatView : UserControl
             new("截取长图", () => _ = RunLongShotAsync(), "image")
         };
 
-        ScrollToEndSoon();
+        StartLanding();
         HideSelectionCopyBar();
     }
 
@@ -173,8 +253,7 @@ public partial class ChatView : UserControl
         // Avalonia's IInputPane is not wired). Listen to its change notification instead of polling: a
         // timer that re-applies the bottom margin fights the platform IME animation and can lock the UI
         // thread on OEM devices.
-        PlatformServices.LayoutInsetsChanged -= OnPlatformLayoutInsetsChanged;
-        PlatformServices.LayoutInsetsChanged += OnPlatformLayoutInsetsChanged;
+        SyncPlatformSubscriptions(attach: true);
         RequestImeHeight(PlatformServices.ImeHeight);
     }
 
@@ -555,6 +634,13 @@ public partial class ChatView : UserControl
 
     private void OnMessagesScrollChanged(object? sender, ScrollChangedEventArgs e)
     {
+        // While landing, the correction timer owns the offset; treating its own writes as user input would
+        // stop the correction immediately.
+        if (_landingActive)
+        {
+            return;
+        }
+
         // Tail-follow bookkeeping: a user scroll changes the offset without changing the extent, while
         // markdown frames growing the transcript change the extent only. Don't let growth mark the user as
         // "scrolled away".
@@ -563,6 +649,10 @@ public partial class ChatView : UserControl
             var extent = MessagesScroll.Extent.Height;
             var distanceFromEnd = extent - MessagesScroll.Viewport.Height - MessagesScroll.Offset.Y;
             _followTail = distanceFromEnd <= 96;
+
+            // The reader moved: remember where (debounced) and offer the way back to the newest output.
+            ScheduleAnchorCapture();
+            UpdateJumpToLatest();
         }
 
         // Near the top: load the previous page automatically (the button remains the explicit path).
@@ -593,6 +683,10 @@ public partial class ChatView : UserControl
         {
             ScrollToEndSoon();
         }
+        else if (!_landingActive)
+        {
+            UpdateJumpToLatest();
+        }
     }
 
     private void BeginOlderPageLoad()
@@ -615,6 +709,16 @@ public partial class ChatView : UserControl
         Dispatcher.UIThread.Post(
             () =>
             {
+                if (_landingReadAhead)
+                {
+                    // The page was fetched only to reach a saved anchor; the landing places the viewport.
+                    _landingReadAhead = false;
+                    _olderLoadInProgress = false;
+                    _landingWatchdog?.Stop();
+                    PostLanding();
+                    return;
+                }
+
                 var delta = MessagesScroll.Extent.Height - _olderAnchorExtent;
                 _olderAnchorExtent = MessagesScroll.Extent.Height;
                 if (delta > 0)
@@ -625,6 +729,7 @@ public partial class ChatView : UserControl
                 _olderAnchorOffset = MessagesScroll.Offset.Y;
                 _olderLoadInProgress = false;
                 _suppressAutoScroll = false;
+                ScheduleAnchorCapture();
             },
             DispatcherPriority.Loaded);
     }
@@ -650,8 +755,471 @@ public partial class ChatView : UserControl
                 {
                     // The viewer may not be attached yet; the next update retries.
                 }
+
+                UpdateJumpToLatest();
             },
             DispatcherPriority.Background);
+    }
+
+    // ---- Landing: open on the answer, not at the bottom (docs/session-landing.md) ----------------
+
+    /// <summary>
+    /// Starts the open sequence. A tail landing keeps the historical behaviour (scroll to the newest
+    /// content immediately); <see cref="ReadingLandingMode.NewestTurn"/> and <see cref="ReadingLandingMode.Resume"/>
+    /// suppress every auto-scroll from the very first frame, so the page never flashes the bottom before
+    /// jumping up to where the reader should be.
+    /// </summary>
+    private void StartLanding()
+    {
+        if (_landingStarted)
+        {
+            return;
+        }
+
+        _landingStarted = true;
+        _landing = _session?.Landing ?? LandingPlan.Tail;
+        _landingIndex = -1;
+        _landingActive = false;
+        _landingReadAhead = false;
+        _landingRetries = 0;
+        _landingContainer = null;
+        _landingLastExtent = -1;
+        _landingStablePasses = 0;
+        // Bounds the "wait until the view is mounted" phase; the settle deadline below is separate.
+        _landingDeadline = DateTime.UtcNow.AddSeconds(5);
+        _landingTimer?.Stop();
+        _landingWatchdog?.Stop();
+
+        if (_landing.IsTail)
+        {
+            _suppressAutoScroll = false;
+            ScrollToEndSoon();
+            return;
+        }
+
+        _suppressAutoScroll = true;
+        _followTail = false;
+        if (_session is { IsHistoryLoaded: true })
+        {
+            PostLanding();
+        }
+    }
+
+    private void OnFirstWindowLoaded(object? sender, EventArgs e)
+    {
+        if (_landing.IsTail)
+        {
+            ScrollToEndSoon();
+            return;
+        }
+
+        PostLanding();
+    }
+
+    private void PostLanding() => Dispatcher.UIThread.Post(BeginLanding, DispatcherPriority.Loaded);
+
+    private void BeginLanding()
+    {
+        if (_session is null || _landing.IsTail || _landingActive)
+        {
+            return;
+        }
+
+        if (!_session.IsHistoryLoaded)
+        {
+            return;
+        }
+
+        var anchor = _landing.Mode == ReadingLandingMode.NewestTurn
+            ? ReadingLanding.NewestTurnAnchor(_session.Timeline)
+            : _landing.Anchor;
+
+        if (!anchor.IsUsable)
+        {
+            // Nothing to anchor on (empty transcript, or a window made only of unidentifiable rows).
+            FallBackToTail("no anchor in window");
+            return;
+        }
+
+        var index = ReadingLanding.IndexOf(_session.Timeline, anchor);
+        if (index < 0)
+        {
+            if (TryLandingReadAhead())
+            {
+                return;
+            }
+
+            // Older than the loaded window and nothing left to fetch: the top of the window is the closest
+            // honest position (dropping to the bottom is exactly what this feature removes).
+            TraceLanding($"anchor {anchor.Kind}:{anchor.Value} not in window → window top");
+            index = 0;
+        }
+
+        var container = BlockContainerAt(index);
+        if (container is null)
+        {
+            // Not measurable yet (the view was started before it was mounted, or the containers are still
+            // being built). Only a tree that *is* attached and still has no container counts as a failure.
+            if (!this.IsAttachedToVisualTree())
+            {
+                if (DateTime.UtcNow > _landingDeadline)
+                {
+                    FallBackToTail("view was never mounted");
+                    return;
+                }
+
+                PostLanding();
+                return;
+            }
+
+            if (_landingRetries++ < 3)
+            {
+                PostLanding();
+                return;
+            }
+
+            FallBackToTail("container never materialised");
+            return;
+        }
+
+        _landingIndex = index;
+        _landingAnchorOffset = anchor.Offset;
+        _landingContainer = container;
+        _landingActive = true;
+        _landingLastExtent = -1;
+        _landingStablePasses = 0;
+        _landingDeadline = DateTime.UtcNow.AddSeconds(2.5);
+        SetOffsetY(ContentY(container) + anchor.Offset);
+        TraceLanding(
+            $"land mode={_landing.Mode} anchor={anchor.Kind}:{anchor.Value} index={index} " +
+            $"offset={MessagesScroll.Offset.Y:F1} extent={MessagesScroll.Extent.Height:F1}");
+
+        if (_landingTimer is null)
+        {
+            _landingTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+            _landingTimer.Tick += (_, _) => PumpLanding();
+        }
+
+        _landingTimer.Start();
+        PumpLanding();
+    }
+
+    /// <summary>
+    /// Fetches at most one older page to reach a saved anchor that sits before the loaded window. The auto
+    /// loader can only see the viewport, so without this a half-read position deep in the history would be
+    /// silently clamped to the window top.
+    /// </summary>
+    private bool TryLandingReadAhead()
+    {
+        if (_session is null || _landingReadAhead || _olderLoadInProgress || !_session.HasOlder)
+        {
+            return false;
+        }
+
+        _landingReadAhead = true;
+        _olderLoadInProgress = true;
+        TraceLanding("anchor missing → one older page");
+        _session.LoadOlderCommand.Execute(null);
+
+        // The insertion event normally answers; the watchdog covers a page that never arrives (offline).
+        _landingWatchdog ??= new DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
+        _landingWatchdog.Stop();
+        _landingWatchdog.Start();
+        _landingWatchdog.Tick -= OnLandingWatchdogTick;
+        _landingWatchdog.Tick += OnLandingWatchdogTick;
+        return true;
+    }
+
+    private void OnLandingWatchdogTick(object? sender, EventArgs e)
+    {
+        _landingWatchdog?.Stop();
+        if (_landingActive || !_landingReadAhead)
+        {
+            return;
+        }
+
+        _landingReadAhead = false;
+        _olderLoadInProgress = false;
+        TraceLanding("read-ahead timed out → window top");
+        PostLanding();
+    }
+
+    /// <summary>
+    /// Re-pins the anchor while deferred Markdown frames are still growing the transcript. Blocks *above*
+    /// the anchor change its y after the first placement, so a single <c>Offset</c> write is not enough.
+    /// </summary>
+    private void PumpLanding()
+    {
+        if (!_landingActive || _session is null)
+        {
+            _landingTimer?.Stop();
+            return;
+        }
+
+        var container = _landingContainer;
+        if (container is null || !container.IsAttachedToVisualTree())
+        {
+            container = BlockContainerAt(_landingIndex);
+            _landingContainer = container;
+        }
+
+        if (container is null)
+        {
+            FinishLanding("container gone");
+            return;
+        }
+
+        var wanted = ContentY(container) + _landingAnchorOffset;
+        var moved = Math.Abs(wanted - MessagesScroll.Offset.Y) > 0.5;
+        if (moved)
+        {
+            SetOffsetY(wanted);
+        }
+
+        var extent = MessagesScroll.Extent.Height;
+        var extentStable = _landingLastExtent >= 0 && Math.Abs(extent - _landingLastExtent) < 0.5;
+        _landingLastExtent = extent;
+        var quiet = !moved && extentStable && MarkdownRenderQueue.IsIdle;
+        _landingStablePasses = quiet ? _landingStablePasses + 1 : 0;
+        if (_landingStablePasses >= 2)
+        {
+            FinishLanding("settled");
+        }
+        else if (DateTime.UtcNow > _landingDeadline)
+        {
+            FinishLanding("deadline");
+        }
+    }
+
+    private void FinishLanding(string reason)
+    {
+        if (!_landingActive && _landingIndex < 0)
+        {
+            return;
+        }
+
+        _landingActive = false;
+        _landingIndex = -1;
+        _landingContainer = null;
+        _landingTimer?.Stop();
+        _landingWatchdog?.Stop();
+        _suppressAutoScroll = false;
+
+        // Landing never resumes tail-follow on its own: streamed output must not drag the reader away from
+        // the answer they just landed on. The 「最新」 pill is the explicit way back.
+        _followTail = DistanceFromEnd() <= 96;
+        TraceLanding($"done: {reason} offset={MessagesScroll.Offset.Y:F1}");
+        UpdateJumpToLatest();
+        SaveReadingAnchor();
+    }
+
+    private void FallBackToTail(string reason)
+    {
+        TraceLanding("fallback to tail: " + reason);
+        _landing = LandingPlan.Tail;
+        _landingActive = false;
+        _landingIndex = -1;
+        _landingContainer = null;
+        _landingTimer?.Stop();
+        _landingWatchdog?.Stop();
+        _suppressAutoScroll = false;
+        ScrollToEndSoon();
+    }
+
+    private void ResetLandingOnUserInput()
+    {
+        if (_landingActive)
+        {
+            // The reader took over: keep the offset they are producing, drop the correction.
+            FinishLanding("user scroll");
+        }
+    }
+
+    private void OnTranscriptPointerPressed(object? sender, PointerPressedEventArgs e) => ResetLandingOnUserInput();
+
+    private void OnTranscriptPointerWheel(object? sender, PointerWheelEventArgs e) => ResetLandingOnUserInput();
+
+    private void OnJumpToLatestClick(object? sender, RoutedEventArgs e)
+    {
+        ScrollToEndSoon();
+        UpdateJumpToLatest();
+    }
+
+    private void UpdateJumpToLatest()
+    {
+        if (JumpToLatestButton is null)
+        {
+            return;
+        }
+
+        var show = _session is not null &&
+                   !_landingActive &&
+                   !_longShotBusy &&
+                   MessagesScroll.Viewport.Height > 0 &&
+                   DistanceFromEnd() > Math.Max(160, MessagesScroll.Viewport.Height * 0.5);
+        JumpToLatestButton.IsVisible = show;
+    }
+
+    private double DistanceFromEnd()
+        => MessagesScroll.Extent.Height - MessagesScroll.Viewport.Height - MessagesScroll.Offset.Y;
+
+    private void SetOffsetY(double value)
+    {
+        var max = Math.Max(0, MessagesScroll.Extent.Height - MessagesScroll.Viewport.Height);
+        var y = Math.Clamp(value, 0, max);
+        if (Math.Abs(y - MessagesScroll.Offset.Y) < 0.5)
+        {
+            return;
+        }
+
+        MessagesScroll.Offset = new Vector(MessagesScroll.Offset.X, y);
+    }
+
+    /// <summary>y of a block inside the scrolled content (the coordinate space of <c>ScrollViewer.Offset</c>).</summary>
+    private double ContentY(Control control)
+    {
+        if (MessagesScroll.Content is not Visual content)
+        {
+            return 0;
+        }
+
+        return control.TranslatePoint(new Point(0, 0), content)?.Y ?? 0;
+    }
+
+    private Control? BlockContainerAt(int index)
+    {
+        if (_session is null || index < 0 || index >= _session.Timeline.Count)
+        {
+            return null;
+        }
+
+        if (_timelineIndex.Count != _session.Timeline.Count)
+        {
+            RebuildTimelineIndex();
+        }
+
+        var item = _session.Timeline[index];
+
+        // The transcript is a plain (non-virtualizing) ItemsControl, so every row is realised. A container
+        // inherits the item as DataContext, so the first (outermost) match in tree order is the row itself.
+        foreach (var visual in TimelineList.GetVisualDescendants())
+        {
+            if (visual is Control { DataContext: { } context } control && ReferenceEquals(context, item))
+            {
+                return control;
+            }
+        }
+
+        return null;
+    }
+
+    private void OnTimelineChanged(object? sender, NotifyCollectionChangedEventArgs e) => RebuildTimelineIndex();
+
+    private void RebuildTimelineIndex()
+    {
+        _timelineIndex.Clear();
+        if (_session is null)
+        {
+            return;
+        }
+
+        var timeline = _session.Timeline;
+        for (var index = 0; index < timeline.Count; index++)
+        {
+            _timelineIndex[timeline[index]] = index;
+        }
+    }
+
+    /// <summary>Debounced: a long drag writes the position once, when it stops.</summary>
+    private void ScheduleAnchorCapture()
+    {
+        if (_session is null || _landingActive)
+        {
+            return;
+        }
+
+        if (_anchorCaptureTimer is null)
+        {
+            _anchorCaptureTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) };
+            _anchorCaptureTimer.Tick += (_, _) =>
+            {
+                _anchorCaptureTimer!.Stop();
+                SaveReadingAnchor();
+            };
+        }
+
+        _anchorCaptureTimer.Stop();
+        _anchorCaptureTimer.Start();
+    }
+
+    /// <summary>
+    /// Reports the block at the top of the viewport as this session's reading position. Rows without a
+    /// durable identity (an optimistic prompt) are skipped: the next identified block gets a negative
+    /// offset instead, which restores the same pixels.
+    /// </summary>
+    private void SaveReadingAnchor()
+    {
+        _anchorCaptureTimer?.Stop();
+        if (_session is null || !_session.IsHistoryLoaded || _landingActive)
+        {
+            return;
+        }
+
+        if (_session.Timeline.Count == 0 || MessagesScroll.Viewport.Height <= 0)
+        {
+            return;
+        }
+
+        if (_timelineIndex.Count != _session.Timeline.Count)
+        {
+            RebuildTimelineIndex();
+        }
+
+        if (_timelineIndex.Count == 0)
+        {
+            return;
+        }
+
+        var top = MessagesScroll.Offset.Y;
+        var seen = new HashSet<int>();
+        foreach (var visual in TimelineList.GetVisualDescendants())
+        {
+            if (visual is not Control { DataContext: { } context } control)
+            {
+                continue;
+            }
+
+            if (!_timelineIndex.TryGetValue(context, out var index) || !seen.Add(index))
+            {
+                continue;
+            }
+
+            var y = ContentY(control);
+            if (y + control.Bounds.Height <= top + 1)
+            {
+                // Entirely above the viewport.
+                continue;
+            }
+
+            if (ReadingLanding.IdentityOf(_session.Timeline[index]) is not { } identity)
+            {
+                continue;
+            }
+
+            _session.SetReadingAnchor(new ReadingAnchor(identity.Kind, identity.Value, top - y));
+            TraceLanding($"save anchor={identity.Kind}:{identity.Value} offset={top - y:F1}");
+            return;
+        }
+    }
+
+    private static void TraceLanding(string message)
+    {
+#if DEBUG
+        if (Environment.GetEnvironmentVariable("DSHREMOTE_SCROLL_TRACE") == "1")
+        {
+            Console.WriteLine($"[Landing] {message}");
+        }
+#endif
     }
 
     /// <summary>

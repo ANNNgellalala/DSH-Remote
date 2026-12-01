@@ -114,6 +114,48 @@ public sealed class WorkspaceSelectionTests : IDisposable
         Assert.Equal(ArcWorkspaceId, vm.Settings.LastWorkspaceId);
     }
 
+    [Fact]
+    public async Task OpeningSessionFromAnotherWorkspace_MovesThePickerLikeAManualSwitch()
+    {
+        await using var vm = await CreateConnectedAsync();
+
+        var arc = vm.WorkspaceChoices.Single(group => group.WorkspaceId == ArcWorkspaceId);
+        vm.SelectedWorkspaceGroup = arc;
+
+        // The row belongs to ws-demo-dshremote but is opened while ws-demo-arc is the current workspace.
+        await OpenAsync(vm, DshRemoteVisibleSessionId);
+
+        Assert.Equal(AppPage.Chat, vm.Page);
+        Assert.Equal(DshRemoteWorkspaceId, vm.SelectedWorkspaceGroup?.WorkspaceId);
+        Assert.Equal(DshRemoteWorkspaceId, vm.Settings.LastWorkspaceId);
+
+        // Back from the chat lands in the session's own workspace, exactly like a manual switch would.
+        vm.BackToListCommand.Execute(null);
+        await WaitUntilAsync(
+            () => vm.Page == AppPage.Sessions && !vm.IsListingSessions,
+            "back on the session list");
+        Assert.Equal(DshRemoteWorkspaceId, vm.SelectedWorkspaceGroup?.WorkspaceId);
+        Assert.Equal(DshRemoteWorkspaceId, vm.Settings.LastWorkspaceId);
+    }
+
+    [Fact]
+    public async Task OpeningSessionFromTheUnreadView_LeavesTheCrossWorkspaceFilter()
+    {
+        await using var vm = await CreateConnectedAsync();
+        vm.SelectedWorkspaceGroup = vm.WorkspaceChoices.Single(group => group.WorkspaceId == ArcWorkspaceId);
+
+        // The "N 个待查看" view: cross-workspace rows that ignore the picker.
+        typeof(MainViewModel).GetProperty(nameof(MainViewModel.IsUnreadOnly))!
+            .GetSetMethod(nonPublic: true)!.Invoke(vm, new object[] { true });
+        Assert.True(vm.IsUnreadOnly);
+
+        await OpenAsync(vm, DshRemoteVisibleSessionId);
+
+        // Acting on a row ends the view; otherwise the workspace switch would be invisible on return.
+        Assert.False(vm.IsUnreadOnly);
+        Assert.Equal(DshRemoteWorkspaceId, vm.SelectedWorkspaceGroup?.WorkspaceId);
+    }
+
     // ---- Helpers -----------------------------------------------------------------------------------
 
     private static async Task<MainViewModel> CreateConnectedAsync()
@@ -130,6 +172,12 @@ public sealed class WorkspaceSelectionTests : IDisposable
     {
         var item = vm.Sessions.Single(session => session.SessionId == sessionId);
         return InvokeAsync(vm, "ArchiveSessionAsync", item);
+    }
+
+    private static Task OpenAsync(MainViewModel vm, string sessionId)
+    {
+        var item = vm.Sessions.Single(session => session.SessionId == sessionId);
+        return InvokeAsync(vm, "OpenSessionAsync", item);
     }
 
     private static Task RefreshAsync(MainViewModel vm) => InvokeAsync(vm, "RefreshSessionsAsync");

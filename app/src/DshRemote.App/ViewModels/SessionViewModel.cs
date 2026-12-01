@@ -32,6 +32,8 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
     private CancellationTokenSource _cts = new();
     private Task? _observeTask;
     private bool _historyLoaded;
+    private readonly LandingPlan _landing;
+    private ReadingAnchor _readingAnchor;
     private long _firstPageMilliseconds;
     private bool _loadingStarted;
     private bool _disposed;
@@ -234,7 +236,8 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
         InteractionHub hub,
         SettingsViewModel settings,
         SessionCacheStore? cache = null,
-        SessionDraftStore? drafts = null)
+        SessionDraftStore? drafts = null,
+        LandingPlan landing = default)
     {
         _client = client;
         _follow = client as ISessionFollowClient;
@@ -242,6 +245,7 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
         _modelClient = client as IModelClient;
         _cache = cache;
         _drafts = drafts;
+        _landing = landing;
         _summary = summary;
         _draft = drafts?.Get(summary.SessionId) ?? string.Empty;
         _modelSelection = summary.ModelSelection;
@@ -351,6 +355,42 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
     /// reasoning + tool calls, with only the final answer visible in the main transcript.
     /// </summary>
     public ObservableCollection<object> Timeline { get; } = new();
+
+    /// <summary>
+    /// Where the chat page should land when it opens (docs/session-landing.md). Decided by the shell before the
+    /// session is marked read, because that is the last moment "unread" is still true.
+    /// </summary>
+    public LandingPlan Landing => _landing;
+
+    /// <summary>True once the first history window (cache or newest page) is rendered into <see cref="Timeline"/>.</summary>
+    public bool IsHistoryLoaded => _historyLoaded;
+
+    /// <summary>
+    /// Raised once the first window is in <see cref="Timeline"/>. The chat page positions itself on this
+    /// instead of on every later transcript update, so a live stream cannot drag the viewport away mid-landing.
+    /// </summary>
+    public event EventHandler? FirstWindowLoaded;
+
+    /// <summary>The saved reading position of this session and, for <see cref="ReadingLandingMode.Resume"/>, the anchor to restore.</summary>
+    public ReadingAnchor ReadingAnchor => _readingAnchor;
+
+    /// <summary>
+    /// Reported by the chat page when the user stops scrolling (debounced) and on exit. The shell persists it
+    /// into the attention document so the next open can resume where this one stopped.
+    /// </summary>
+    public event EventHandler<ReadingAnchor>? ReadingAnchorObserved;
+
+    /// <summary>Records the current reading position; unusable anchors are ignored.</summary>
+    public void SetReadingAnchor(ReadingAnchor anchor)
+    {
+        if (!anchor.IsUsable || _disposed)
+        {
+            return;
+        }
+
+        _readingAnchor = anchor;
+        ReadingAnchorObserved?.Invoke(this, anchor);
+    }
 
     /// <summary>Full-screen composer editor (enabled by the global "输入时展开全屏" setting).</summary>
     public bool IsComposerExpanded
@@ -1790,6 +1830,8 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
             Raise(nameof(ShowEmptyMessages), nameof(IsOpening), nameof(ShowBeginning),
                 nameof(FirstPageMilliseconds), nameof(FirstPageText));
             TranscriptUpdated?.Invoke(this, EventArgs.Empty);
+            // The chat page positions itself once, after the first window exists (docs/session-landing.md).
+            FirstWindowLoaded?.Invoke(this, EventArgs.Empty);
 
             // Phase 2: subscribe to live follow in the background; its snapshot skips events already shown.
             // Bail out when this generation was superseded or the view was closed while history loaded.
