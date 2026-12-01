@@ -981,6 +981,13 @@ SHA-256 `b6a3ed41…06880e4946`）。口令/指纹/备份要求/迁移步骤见 
   Desktop / Android 构建 0 warning 0 error；上传 HTTP 201，网关回读 sha256 与本地一致；
   桌面 `--demo` 实拍四种状态截图见 [docs/design/session-states](docs/design/session-states)。
 - 设计与实现：[docs/session-states.md](docs/session-states.md)、[docs/session-states-ui.md](docs/session-states-ui.md)。
+## 2026-12-02 会话页移除「↓ 最新」浮标
+
+- **现象**：右下角浮动按钮「↓ 最新」悬在正文上方，正好压住答案最后几行（真机截图中遮住"……混在了一起"那一段）；它唯一的作用是滚到底部，而"继续往下划"本来就能到底。
+- **结论**：设计上多余，整个控件删除——`ChatView.axaml` 的 `JumpToLatestButton`、`ChatView.axaml.cs` 的 `OnJumpToLatestClick` / `UpdateJumpToLatest` 及 4 处调用点（滚动、布局、`ScrollToEndSoon`、`FinishLanding`）一并去掉。
+- **回到最新**：改为手动下滑。锚定落点收尾后 `_followTail=false` 时视图不跟随；用户滚到距底 96dp 内，`OnMessagesScrollChanged` 自动把 `_followTail` 置回 `true`，实时输出继续跟随。落点/锚点/长截图逻辑不变。
+- **验证**：`DshRemote.App` 构建 0 warning 0 error（含 XAML 编译）；`scripts/run-tests.ps1 -Project DshRemote.App.Tests` **153/153** 通过。设计与行为表同步更新：[docs/session-landing.md](docs/session-landing.md)。
+
 ## 许可证
 
 [MIT](LICENSE) © 2026 Feng

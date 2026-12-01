@@ -650,9 +650,8 @@ public partial class ChatView : UserControl
             var distanceFromEnd = extent - MessagesScroll.Viewport.Height - MessagesScroll.Offset.Y;
             _followTail = distanceFromEnd <= 96;
 
-            // The reader moved: remember where (debounced) and offer the way back to the newest output.
+            // The reader moved: remember where (debounced).
             ScheduleAnchorCapture();
-            UpdateJumpToLatest();
         }
 
         // Near the top: load the previous page automatically (the button remains the explicit path).
@@ -682,10 +681,6 @@ public partial class ChatView : UserControl
         if (_followTail && distanceFromEnd > 1)
         {
             ScrollToEndSoon();
-        }
-        else if (!_landingActive)
-        {
-            UpdateJumpToLatest();
         }
     }
 
@@ -755,8 +750,6 @@ public partial class ChatView : UserControl
                 {
                     // The viewer may not be attached yet; the next update retries.
                 }
-
-                UpdateJumpToLatest();
             },
             DispatcherPriority.Background);
     }
@@ -1006,10 +999,9 @@ public partial class ChatView : UserControl
         _suppressAutoScroll = false;
 
         // Landing never resumes tail-follow on its own: streamed output must not drag the reader away from
-        // the answer they just landed on. The 「最新」 pill is the explicit way back.
+        // the answer they just landed on.
         _followTail = DistanceFromEnd() <= 96;
         TraceLanding($"done: {reason} offset={MessagesScroll.Offset.Y:F1}");
-        UpdateJumpToLatest();
         SaveReadingAnchor();
     }
 
@@ -1038,27 +1030,6 @@ public partial class ChatView : UserControl
     private void OnTranscriptPointerPressed(object? sender, PointerPressedEventArgs e) => ResetLandingOnUserInput();
 
     private void OnTranscriptPointerWheel(object? sender, PointerWheelEventArgs e) => ResetLandingOnUserInput();
-
-    private void OnJumpToLatestClick(object? sender, RoutedEventArgs e)
-    {
-        ScrollToEndSoon();
-        UpdateJumpToLatest();
-    }
-
-    private void UpdateJumpToLatest()
-    {
-        if (JumpToLatestButton is null)
-        {
-            return;
-        }
-
-        var show = _session is not null &&
-                   !_landingActive &&
-                   !_longShotBusy &&
-                   MessagesScroll.Viewport.Height > 0 &&
-                   DistanceFromEnd() > Math.Max(160, MessagesScroll.Viewport.Height * 0.5);
-        JumpToLatestButton.IsVisible = show;
-    }
 
     private double DistanceFromEnd()
         => MessagesScroll.Extent.Height - MessagesScroll.Viewport.Height - MessagesScroll.Offset.Y;

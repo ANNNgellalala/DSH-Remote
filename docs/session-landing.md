@@ -32,7 +32,7 @@ ScrollToEndSoon();
 3. 首帧就是正确位置：不允许"先到底、再跳上去"的闪动。
 4. 落点是**粘住**的：Markdown 分帧渲染把上方内容撑高时，锚点不漂。
 5. 半读位置不在已加载窗口里时，有界地补一页历史；补不到就落窗口顶部，绝不悄悄退回底部。
-6. 给一个明确的"回到最新"出口（浮动按钮），否则锚定模式下会没有下到最新的手段。
+6. **不放**"回到最新"浮标（2026-12-02 移除）：锚定模式下回到最新靠手动下滑，滚到距底 96dp 内自动恢复跟随。
 
 **非目标**
 
@@ -141,8 +141,9 @@ if |wanted - Offset.Y| > 0.5 → Offset.Y = wanted
 `FinishLanding` 里 `_followTail = DistanceFromEnd() <= 96`：落点本来就在底部（短会话被 `maxOffset` 钳住）时
 自动恢复跟随；落在历史里则**不**跟随——实时输出不能把正在读答案的人拽走。
 
-`↓ 最新` 浮标（`JumpToLatestButton`，网格 row 2 的 overlay）在"距底 > max(160px, 半屏)"时出现，
-点击 `ScrollToEndSoon()` 并恢复跟随。这是锚定模式的唯一出口，不能省。
+回到最新不再有浮动按钮：手动下滑即可，`OnMessagesScrollChanged` 在距底 96dp 内把 `_followTail` 置回 `true`，
+之后新输出继续自动跟随。浮标曾作为"锚定模式的唯一出口"存在，但在手机上它悬在正文右下角、压住答案最后几行
+（见 2026-12-02 反馈），而"继续往下划"本身就是最自然的出口，故整个控件与它的显示判定一起删除。
 
 ## 6. 持久化
 
@@ -178,7 +179,7 @@ if |wanted - Offset.Y| > 0.5 → Offset.Y = wanted
 | `app/src/DshRemote.App/ViewModels/SessionViewModel.cs` | ctor 接 `LandingPlan`、`Landing` / `IsHistoryLoaded` / `ReadingAnchor`、`FirstWindowLoaded`、`ReadingAnchorObserved`、`SetReadingAnchor` |
 | `app/src/DshRemote.App/ViewModels/MainViewModel.cs` | 打开前 `ReadingLanding.Decide`（在 `MarkSessionRead` 之前）、订阅并防抖落盘、退后台 flush、dispose 停表 |
 | `app/src/DshRemote.App/Views/ChatView.axaml.cs` | 落点状态机（首帧抑制 / 计时器补偿 / 有界回补 / 用户接管 / 释放）、锚点上报与防抖、`DSHREMOTE_SCROLL_TRACE` |
-| `app/src/DshRemote.App/Views/ChatView.axaml` | `TimelineList` 命名、`↓ 最新` 浮标 |
+| `app/src/DshRemote.App/Views/ChatView.axaml` | `TimelineList` 命名（`↓ 最新` 浮标已于 2026-12-02 删除） |
 | `app/tests/DshRemote.App.Tests/ReadingLandingTests.cs`（新增） | 落点规则 + 锚点解析（纯逻辑，含"块消失 → 退到上一块"） |
 | `app/tests/DshRemote.App.Tests/SessionStateProjectionTests.cs` | 未读打开 → `NewestTurn`；已读 + 有位置 → `Resume`；上报后跨重启仍在 |
 
@@ -195,7 +196,7 @@ if |wanted - Offset.Y| > 0.5 → Offset.Y = wanted
 | 正在跑 + 上一轮未读 | 落底部 | §3 拍板 2 |
 | 通知点开 / 未读筛选点开 | 与列表打开同一条路径 | 都走 `OpenSessionAsync` |
 | 键盘弹出改变视口高度 | 落点收尾后不再补偿 | 用户此刻在输入，位置稳定优先 |
-| 长截图 | `_landingActive` 与 `_longShotBusy` 期间浮标不显示；落点期间仍会先收尾 | — |
+| 长截图 | 落点期间仍会先收尾再开始截图 | — |
 | 桌面头（鼠标） | 滚轮同样会打断落点补偿 | `PointerWheelChanged` tunnel |
 
 ### 8.2 已读语义（未改）
@@ -242,7 +243,7 @@ pwsh -File scripts/run-tests.ps1 -Filter ReadingLanding
 | 往上划到历史中段 → 返回列表 → 再进 | 回到刚才的位置（不是底部） |
 | 同上，然后杀掉 App 重进 | 位置仍在（attention 文档已落盘） |
 | 打开未读会话后不滚动，等 3s 再返回 | 再进仍是答案开头（落点收尾时已上报） |
-| 在锚定位置时该会话继续输出 | 视图**不动**；`↓ 最新` 浮标出现；点击回到底部并恢复跟随 |
+| 在锚定位置时该会话继续输出 | 视图**不动**；手动下滑到底部后恢复跟随（没有浮标） |
 | 长答案（Markdown 分帧）会话 | 落点后 1–2s 内答案开头不被推走（`settled` 收尾） |
 | 半读位置在更早的历史（> 首窗） | 自动补一页后落到位；日志有 `one older page` |
 | 离线打开有半读位置的会话 | 落窗口顶部，不卡死、不退到底 |
