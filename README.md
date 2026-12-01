@@ -987,6 +987,10 @@ SHA-256 `b6a3ed41…06880e4946`）。口令/指纹/备份要求/迁移步骤见 
 - **结论**：设计上多余，整个控件删除——`ChatView.axaml` 的 `JumpToLatestButton`、`ChatView.axaml.cs` 的 `OnJumpToLatestClick` / `UpdateJumpToLatest` 及 4 处调用点（滚动、布局、`ScrollToEndSoon`、`FinishLanding`）一并去掉。
 - **回到最新**：改为手动下滑。锚定落点收尾后 `_followTail=false` 时视图不跟随；用户滚到距底 96dp 内，`OnMessagesScrollChanged` 自动把 `_followTail` 置回 `true`，实时输出继续跟随。落点/锚点/长截图逻辑不变。
 - **验证**：`DshRemote.App` 构建 0 warning 0 error（含 XAML 编译）；`scripts/run-tests.ps1 -Project DshRemote.App.Tests` **153/153** 通过。设计与行为表同步更新：[docs/session-landing.md](docs/session-landing.md)。
+- **发布**：`dist/apk/dshremote-1.9.2-51-arm64-release.apk`（36,604,512 B / 34.91 MiB，sha256 `af8c9ccc37eba0b2da8edc37db65ad2bf7d719d7290c4c7606879d6ad87dbc2a`，证书 `CN=DSH Remote` / `b6a3ed41…`，`apksigner verify` 通过）；直链
+  <https://remotedsh.duckdns.org:9443/__gateway/resources/dsh-remote/dshremote-1.9.2-51-arm64-release.apk>。
+  网关 `dsh-remote` 保留 1.9.2 / 1.9.0 / 1.8.8 三版；服务器回读 sha256 与本地一致，下载页最新卡片已切到 1.9.2。
+- **版本号**：1.9.1-50 只在本地构建过、从未上传，故本次直接发 1.9.2-51，保证网关与手机的 versionCode 单调。
 
 ## 许可证
 
