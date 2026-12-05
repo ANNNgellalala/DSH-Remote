@@ -16,6 +16,14 @@ public enum AppPage
     Settings
 }
 
+/// <summary>Whether this host offers the worktree plugin's <c>worktreeManager</c> namespace.</summary>
+internal enum WorktreeSupport
+{
+    Unknown,
+    Available,
+    Unavailable
+}
+
 /// <summary>
 /// Root view-model: owns the connection, the session list and the currently open conversation.
 /// Commands are safe to call from XAML; every failure lands in <see cref="ErrorMessage"/> instead of
@@ -35,6 +43,19 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private readonly HashSet<string> _sessionsWithSentPrompt = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string?> _workspaceIdBySessionId = new(StringComparer.Ordinal);
 
+    // ---- Worktree plugin (optional desktop plugin; absent hosts degrade to cwd-only labels) ----------
+    private readonly Dictionary<string, DshWorkspaceWorktrees?> _worktreeCache = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _worktreeCacheAt = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _worktreeGeneration = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _worktreeRequestIds = new(StringComparer.Ordinal);
+    private WorktreeSupport _worktreeSupport = WorktreeSupport.Unknown;
+
+    /// <summary>How long a worktree navigation read stays fresh; the list poll runs every 30 s.</summary>
+    private static readonly TimeSpan WorktreeCacheTtl = TimeSpan.FromSeconds(20);
+
+    /// <summary>A stuck plugin read must never hold the session list; one workspace is a small payload.</summary>
+    private static readonly TimeSpan WorktreeRequestTimeout = TimeSpan.FromSeconds(4);
+
     /// <summary>
     /// Every row the host listed, including subagent rows hidden from the phone list. Interaction attribution
     /// uses this to map a subagent's <c>agentId</c> to its visible parent.
@@ -53,6 +74,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private SessionAttentionStore? _attention;
     private DispatcherTimer? _anchorSaveTimer;
     private bool _isUnreadOnly;
+    private SessionListSurface _listSurface = SessionListSurface.Content;
     private bool _foregroundHooked;
     private DispatcherTimer? _listPollTimer;
     private string _shapeSignature = string.Empty;
@@ -616,6 +638,15 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             }
 
             RefreshSelectedWorkspace();
+            Raise(nameof(SessionTargets), nameof(SelectedSessionTarget), nameof(HasWorktreeTargets));
+            UpdateCurrentSessionLocation();
+            if (value is not null && _client?.State == DshConnectionState.Connected)
+            {
+                // Fetch in the background: selecting a workspace must not wait on the plugin, and a slow or
+                // missing plugin only costs the worktree labels, never the list.
+                _ = RefreshWorktreesAsync(value);
+            }
+
             WorkspaceSelectionChanged?.Invoke(this, EventArgs.Empty);
         }
     }
@@ -625,6 +656,28 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public string SelectedWorkspacePath => SelectedWorkspaceGroup?.PathText ?? string.Empty;
 
     public bool HasSelectedWorkspacePath => !string.IsNullOrWhiteSpace(SelectedWorkspacePath);
+
+    /// <summary>Where 「＋ 新建会话」 will create: the main checkout, or one managed Worktree.</summary>
+    public IReadOnlyList<SessionTargetViewModel> SessionTargets =>
+        SelectedWorkspaceGroup is { } group ? group.SessionTargets : Array.Empty<SessionTargetViewModel>();
+
+    public SessionTargetViewModel? SelectedSessionTarget
+    {
+        get => SelectedWorkspaceGroup?.SelectedTarget;
+        set
+        {
+            if (SelectedWorkspaceGroup is not { } group || ReferenceEquals(group.SelectedTarget, value))
+            {
+                return;
+            }
+
+            group.SelectedTarget = value;
+            Raise(nameof(SelectedSessionTarget), nameof(HasWorktreeTargets));
+        }
+    }
+
+    /// <summary>True when the selected workspace has at least one usable Worktree to create in.</summary>
+    public bool HasWorktreeTargets => SelectedWorkspaceGroup?.HasWorktreeTargets == true;
 
     public bool HasSelectedWorkspaceArchived => SelectedWorkspaceArchivedSessions.Count > 0;
 
@@ -764,8 +817,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                     nameof(IsChatPage),
                     nameof(IsDesktopsPage),
                     nameof(IsSettingsPage),
-                    nameof(ShowConnectionBar),
-                    nameof(IsSessionsEmpty));
+                    nameof(ShowConnectionBar));
                 UpdateListPolling();
             }
         }
@@ -944,6 +996,25 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     /// </summary>
     public ObservableCollection<SessionListViewModel> VisibleSessions { get; } = new();
 
+    /// <summary>
+    /// What the row area shows right now — the single source of the three visibility flags below. It is
+    /// derived from the rendered rows only (never from <see cref="Page"/>), so switching pages cannot
+    /// resurrect a stale empty state and exactly one layer can ever be visible.
+    /// </summary>
+    public SessionListSurface ListSurface => _listSurface;
+
+    /// <summary>The scroll area renders rows and/or the archived bucket.</summary>
+    public bool ShowSessionList => _listSurface == SessionListSurface.Content;
+
+    /// <summary>No active or archived session in the selected workspace.</summary>
+    public bool ShowWorkspaceEmpty => _listSurface == SessionListSurface.WorkspaceEmpty;
+
+    /// <summary>The unread filter is on and nothing matches.</summary>
+    public bool ShowUnreadFilterEmpty => _listSurface == SessionListSurface.UnreadEmpty;
+
+    /// <summary>Archived rows are workspace-scoped, so the cross-workspace unread view never mixes them in.</summary>
+    public bool ShowArchivedBucket => !_isUnreadOnly && HasSelectedWorkspaceArchived;
+
     public ICommand ToggleUnreadOnlyCommand { get; }
 
     /// <summary>Narrows the list to sessions finished/failed since this phone last read them.</summary>
@@ -954,7 +1025,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         {
             if (SetProperty(ref _isUnreadOnly, value))
             {
-                Raise(nameof(HasUnreadEntry), nameof(UnreadEntryText), nameof(IsVisibleSessionsEmpty), nameof(IsUnreadFilterEmpty), nameof(SessionsSummary));
+                // Rebuild owns every derived property (rows, surface, header counters), so entering and
+                // leaving the filter cannot leave a stale empty state behind.
                 RebuildVisibleSessions();
             }
         }
@@ -970,12 +1042,6 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public bool HasUnreadEntry => _isUnreadOnly || UnreadCount > 0;
 
     public string UnreadEntryText => _isUnreadOnly ? "显示全部" : $"{UnreadCount} 个待查看 ›";
-
-    /// <summary>True while the rendered list is empty although the workspace itself is not.</summary>
-    public bool IsVisibleSessionsEmpty => VisibleSessions.Count == 0;
-
-    /// <summary>The unread filter is on and nothing matches: show a way back instead of a blank list.</summary>
-    public bool IsUnreadFilterEmpty => _isUnreadOnly && VisibleSessions.Count == 0;
 
     private void ToggleUnreadOnly()
     {
@@ -1010,7 +1076,36 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             }
         }
 
-        Raise(nameof(IsVisibleSessionsEmpty), nameof(IsUnreadFilterEmpty), nameof(HasUnreadEntry), nameof(UnreadEntryText), nameof(SessionsSummary));
+        RefreshListSurface();
+        Raise(nameof(SessionsSummary), nameof(HasUnreadEntry), nameof(UnreadEntryText));
+    }
+
+    /// <summary>
+    /// Recomputes the row-area surface and publishes it. Called from <see cref="RebuildVisibleSessions"/>
+    /// only: <see cref="VisibleSessions"/> is written nowhere else, so there is exactly one recompute point.
+    /// </summary>
+    private void RefreshListSurface()
+    {
+        var surface = SessionListSurfacePolicy.Resolve(
+            _isUnreadOnly,
+            VisibleSessions.Count,
+            HasSelectedWorkspaceArchived);
+
+        var changed = surface != _listSurface;
+        _listSurface = surface;
+
+        // The archived bucket is hidden while the cross-workspace filter is on, regardless of the surface.
+        Raise(nameof(ShowArchivedBucket));
+        if (!changed)
+        {
+            return;
+        }
+
+        Raise(
+            nameof(ListSurface),
+            nameof(ShowSessionList),
+            nameof(ShowWorkspaceEmpty),
+            nameof(ShowUnreadFilterEmpty));
     }
 
     /// <summary>
@@ -1030,9 +1125,6 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     }
 
     public bool HasCachedSessions => IsShowingCachedSessions;
-
-    public bool IsSessionsEmpty => Page == AppPage.Sessions && !IsListingSessions &&
-                                   (SelectedWorkspaceGroup is null || SelectedWorkspaceGroup.Sessions.Count == 0);
 
     public string SessionsSummary
     {
@@ -1137,6 +1229,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             var client = AppHost.CreateClient(useDemo);
             client.StateChanged += OnClientStateChanged;
             _client = client;
+            // Worktree facts belong to the desktop that was just connected; a different one must not inherit
+            // another desktop's branches or bindings.
+            ResetWorktreeState();
             if (client is IAclGuardClient aclClient)
             {
                 Settings.AttachAclClient(aclClient);
@@ -1272,7 +1367,6 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         finally
         {
             IsListingSessions = false;
-            Raise(nameof(IsSessionsEmpty));
         }
     }
 
@@ -1502,6 +1596,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 WorkspaceChoices.Add(group);
             }
 
+            // Re-apply the last known worktree facts (and the cwd-only fallback) before the selection is
+            // restored, so the first paint already labels rows that run outside the main checkout.
+            ApplyCachedWorktrees();
+
             // Re-open the previously selected workspace (which may now be empty), else the ungrouped
             // bucket the user was on, else the one with activity, else the first.
             var selected = (!string.IsNullOrWhiteSpace(previousWorkspaceId)
@@ -1521,17 +1619,24 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             _hub.UpdateSessionCatalog(_allSessionsById, _workspaceTitleBySessionId);
             RefreshPendingBadges();
 
+            // Rebuild unconditionally: the picker selection may be reference-equal (both null after a
+            // disconnect), in which case its setter does not run and the projection would stay stale.
+            RebuildVisibleSessions();
+            UpdateCurrentSessionLocation();
+
             Raise(
                 nameof(HasSessions),
                 nameof(SessionsSummary),
-                nameof(IsSessionsEmpty),
                 nameof(HasWorkspaceGroups),
                 nameof(ArchivedSessionCount),
                 nameof(HasSelectedWorkspaceArchived),
                 nameof(ArchivedHeaderText),
                 nameof(SelectedWorkspaceName),
                 nameof(SelectedWorkspacePath),
-                nameof(HasSelectedWorkspacePath));
+                nameof(HasSelectedWorkspacePath),
+                nameof(SessionTargets),
+                nameof(SelectedSessionTarget),
+                nameof(HasWorktreeTargets));
     }
 
     /// <summary>
@@ -1600,10 +1705,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             nameof(SessionsSummary),
             nameof(UnreadCount),
             nameof(HasUnreadEntry),
-            nameof(UnreadEntryText),
-            nameof(IsSessionsEmpty),
-            nameof(IsVisibleSessionsEmpty),
-            nameof(IsUnreadFilterEmpty));
+            nameof(UnreadEntryText));
 
         if (_isUnreadOnly)
         {
@@ -1858,13 +1960,15 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             nameof(SelectedWorkspaceName),
             nameof(SelectedWorkspacePath),
             nameof(HasSelectedWorkspacePath),
+            nameof(SessionTargets),
+            nameof(SelectedSessionTarget),
+            nameof(HasWorktreeTargets),
             nameof(HasSelectedWorkspaceArchived),
             nameof(ArchivedHeaderText),
             nameof(SessionsSummary),
             nameof(UnreadCount),
             nameof(HasUnreadEntry),
             nameof(UnreadEntryText),
-            nameof(IsSessionsEmpty),
             nameof(HasSessions));
     }
 
@@ -1873,6 +1977,177 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             _workspaceIdBySessionId.GetValueOrDefault(sessionId),
             _selectedWorkspaceId,
             StringComparison.Ordinal);
+
+    // ---- Worktree navigation (read-only; creation lives in CreateSessionInGroupAsync) ----------------
+
+    /// <summary>Re-applies the cached worktree facts to freshly rebuilt groups (and the cwd fallback).</summary>
+    private void ApplyCachedWorktrees()
+    {
+        foreach (var group in WorkspaceGroups)
+        {
+            if (group.WorkspaceId is { } workspaceId && _worktreeCache.TryGetValue(workspaceId, out var navigation))
+            {
+                group.ApplyWorktrees(navigation);
+            }
+            else
+            {
+                // No data (plugin absent / not Git / read failed): still label rows whose cwd is not the
+                // workspace directory, so "this is not the main checkout" survives without the plugin.
+                group.ApplyWorktrees(null);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Reads one Workspace's worktree navigation. Failures are deliberately swallowed: the feature is
+    /// optional, and a missing plugin must cost only the label, never the list or the session open path.
+    /// </summary>
+    private async Task RefreshWorktreesAsync(WorkspaceGroupViewModel group, bool force = false)
+    {
+        if (_disposed || group.WorkspaceId is not { } workspaceId || group.IsUngrouped || group.IsArchived)
+        {
+            return;
+        }
+
+        if (_client is not IWorktreeClient client)
+        {
+            _worktreeSupport = WorktreeSupport.Unavailable;
+            group.ApplyWorktrees(null);
+            return;
+        }
+
+        if (_worktreeSupport == WorktreeSupport.Unavailable)
+        {
+            group.ApplyWorktrees(null);
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        if (!force &&
+            _worktreeCache.TryGetValue(workspaceId, out var cached) &&
+            _worktreeCacheAt.TryGetValue(workspaceId, out var fetchedAt) &&
+            now - fetchedAt < WorktreeCacheTtl.TotalMilliseconds)
+        {
+            group.ApplyWorktrees(cached);
+            UpdateCurrentSessionLocation();
+            return;
+        }
+
+        var generation = NextWorktreeGeneration(workspaceId);
+        using var timeout = new CancellationTokenSource(WorktreeRequestTimeout);
+        try
+        {
+            var navigation = await client.GetWorkspaceWorktreesAsync(workspaceId, timeout.Token).ConfigureAwait(true);
+            if (_disposed || generation != CurrentWorktreeGeneration(workspaceId))
+            {
+                return;
+            }
+
+            _worktreeSupport = WorktreeSupport.Available;
+            _worktreeCache[workspaceId] = navigation;
+            _worktreeCacheAt[workspaceId] = Environment.TickCount64;
+            group.ApplyWorktrees(navigation);
+            UpdateCurrentSessionLocation();
+            if (ReferenceEquals(group, SelectedWorkspaceGroup))
+            {
+                Raise(nameof(SessionTargets), nameof(SelectedSessionTarget), nameof(HasWorktreeTargets));
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // The 4 s budget elapsed: keep the previous labels and try again on the next selection/refresh.
+        }
+        catch (DshRemoteException ex) when (IsWorktreeNamespaceMissing(ex.Code))
+        {
+            // Old host / plugin not installed: stop asking for this connection, keep the cwd fallback.
+            _worktreeSupport = WorktreeSupport.Unavailable;
+            _worktreeCache[workspaceId] = null;
+            _worktreeCacheAt[workspaceId] = Environment.TickCount64;
+            group.ApplyWorktrees(null);
+        }
+        catch (DshRemoteException ex) when (IsWorktreeDomainCode(ex.Code))
+        {
+            // Plugin is there but this Workspace cannot have worktrees (not a Git repo, missing root, ...).
+            var empty = DshWorkspaceWorktrees.Empty(workspaceId);
+            _worktreeSupport = WorktreeSupport.Available;
+            _worktreeCache[workspaceId] = empty;
+            _worktreeCacheAt[workspaceId] = Environment.TickCount64;
+            group.ApplyWorktrees(empty);
+            System.Diagnostics.Debug.WriteLine($"[Worktrees] {workspaceId}: {ex.Code} {ex.Message}");
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[Worktrees] read failed: {ex.Message}");
+        }
+    }
+
+    private int NextWorktreeGeneration(string workspaceId)
+    {
+        var next = _worktreeGeneration.TryGetValue(workspaceId, out var current) ? current + 1 : 1;
+        _worktreeGeneration[workspaceId] = next;
+        return next;
+    }
+
+    private int CurrentWorktreeGeneration(string workspaceId) =>
+        _worktreeGeneration.TryGetValue(workspaceId, out var current) ? current : 0;
+
+    /// <summary>An endpoint/namespace 404 means "feature absent", not "connection lost".</summary>
+    private static bool IsWorktreeNamespaceMissing(string code)
+    {
+        if (string.Equals(code, DshRemoteException.Codes.EndpointUnavailable, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        var normalized = code.ToLowerInvariant();
+        return normalized.Contains("endpoint", StringComparison.Ordinal) &&
+               (normalized.Contains("not-found", StringComparison.Ordinal) ||
+                normalized.Contains("unknown", StringComparison.Ordinal) ||
+                normalized.Contains("unavailable", StringComparison.Ordinal));
+    }
+
+    /// <summary>Stable domain codes from the plugin's contract (the namespace itself answered).</summary>
+    private static bool IsWorktreeDomainCode(string code) =>
+        code.StartsWith("WORKTREE_", StringComparison.Ordinal) ||
+        code.StartsWith("WORKSPACE_", StringComparison.Ordinal) ||
+        code.StartsWith("GIT_", StringComparison.Ordinal) ||
+        code.StartsWith("SIDECAR_", StringComparison.Ordinal);
+
+    /// <summary>Keeps the open chat's header in step with a later worktree read.</summary>
+    private void UpdateCurrentSessionLocation()
+    {
+        var session = CurrentSession;
+        if (session is null)
+        {
+            return;
+        }
+
+        var group = FindGroupForSession(session.SessionId);
+        var worktree = group?.FindWorktree(session.SessionId, session.Summary.Cwd);
+        session.SetLocation(group?.Path, worktree?.WorktreeId, worktree?.DisplayBranch, worktree?.Path);
+    }
+
+    private WorkspaceGroupViewModel? FindGroupForSession(string sessionId)
+    {
+        if (!_workspaceIdBySessionId.TryGetValue(sessionId, out var workspaceId) ||
+            string.IsNullOrWhiteSpace(workspaceId))
+        {
+            return null;
+        }
+
+        return WorkspaceGroups.FirstOrDefault(group =>
+            string.Equals(group.WorkspaceId, workspaceId, StringComparison.Ordinal));
+    }
+
+    private void ResetWorktreeState()
+    {
+        _worktreeCache.Clear();
+        _worktreeCacheAt.Clear();
+        _worktreeGeneration.Clear();
+        _worktreeRequestIds.Clear();
+        _worktreeSupport = WorktreeSupport.Unknown;
+    }
+
 
     public bool HasWorkspaceGroups => WorkspaceGroups.Count > 0;
 
@@ -1888,15 +2163,17 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             return;
         }
 
+        var target = group.SelectedTarget ?? group.SessionTargets.FirstOrDefault();
         ErrorMessage = string.Empty;
         try
         {
-            // A workspace's "new session" is a single slot in the user's mental model: tapping
-            // 「＋ 新建会话」 again must return to the still-unused blank session (and its unsent draft)
-            // instead of creating another "(空白会话)" row. Once a prompt is sent the session stops
-            // being blank and the next tap creates a genuinely new one.
+            // A workspace's "new session" is a single slot per checkout: tapping again must return to the
+            // still-unused blank session (and its draft) of *that target*. Reusing the main checkout's blank
+            // session for a worktree (or vice versa) would silently move the draft to another directory.
             var existingBlank = group.Sessions
-                .Where(session => session.IsBlank && !_sessionsWithSentPrompt.Contains(session.SessionId))
+                .Where(session => session.IsBlank &&
+                                  !_sessionsWithSentPrompt.Contains(session.SessionId) &&
+                                  SessionMatchesTarget(session, group, target))
                 .OrderByDescending(session => session.Summary.UpdatedAt)
                 .FirstOrDefault();
             if (existingBlank is not null)
@@ -1905,9 +2182,31 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 return;
             }
 
-            var sessionId = await workspaceClient.CreateSessionAsync(group.WorkspaceId).ConfigureAwait(true);
-            ShowToast("已创建新会话");
+            string sessionId;
+            if (target is { WorktreeId: { } worktreeId })
+            {
+                sessionId = await CreateWorktreeSessionAsync(group, worktreeId).ConfigureAwait(true);
+                if (sessionId.Length == 0)
+                {
+                    return;
+                }
+            }
+            else
+            {
+                sessionId = await workspaceClient.CreateSessionAsync(group.WorkspaceId).ConfigureAwait(true);
+                ShowToast("已创建新会话");
+            }
+
+            // The host just created the session; its binding/worktree data is new. Refresh the worktree
+            // facts *before* the list rebuild so the new group (and the row we are about to open) already
+            // carries the label and the blank-session reuse sees the binding next time.
+            if (target is { WorktreeId: not null })
+            {
+                await RefreshWorktreesAsync(group, force: true).ConfigureAwait(true);
+            }
+
             await LoadSessionsAsync().ConfigureAwait(true);
+
             var item = Sessions.FirstOrDefault(session =>
                 string.Equals(session.SessionId, sessionId, StringComparison.Ordinal));
             if (item is not null)
@@ -1919,6 +2218,129 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         {
             ErrorMessage = "新建会话失败: " + Describe(ex);
         }
+    }
+
+    /// <summary>
+    /// Creates a Session inside one managed Worktree through the plugin's own transaction. The request id
+    /// is the plugin's idempotency key for one user action, so a transport retry reuses it instead of
+    /// producing a second session; a refused creation drops it so the next tap starts cleanly.
+    /// </summary>
+    private async Task<string> CreateWorktreeSessionAsync(WorkspaceGroupViewModel group, string worktreeId)
+    {
+        if (_client is not IWorktreeClient worktreeClient)
+        {
+            ErrorMessage = "当前客户端不支持在工作树中新建会话。";
+            return string.Empty;
+        }
+
+        var workspaceId = group.WorkspaceId!;
+        var key = workspaceId + "|" + worktreeId;
+        if (!_worktreeRequestIds.TryGetValue(key, out var requestId))
+        {
+            requestId = Guid.NewGuid().ToString("D");
+            _worktreeRequestIds[key] = requestId;
+        }
+
+        DshWorktreeSessionCreation result;
+        try
+        {
+            result = await worktreeClient
+                .CreateWorktreeSessionAsync(workspaceId, worktreeId, requestId)
+                .ConfigureAwait(true);
+        }
+        catch (DshRemoteException ex) when (ex.IsTransportFailure)
+        {
+            // Keep the request id: the same action is being retried after the connection returns.
+            throw;
+        }
+        catch (DshRemoteException ex) when (IsWorktreeDomainCode(ex.Code))
+        {
+            // The plugin answered with a known domain refusal (Forge off, conflict, missing worktree...).
+            // Translate it once here so the banner explains what to do on the desktop.
+            _worktreeRequestIds.Remove(key);
+            throw new DshRemoteException(
+                ex.Code,
+                DescribeWorktreeFailure(ex.Code, ex.Message),
+                ex.Details,
+                ex);
+        }
+        catch
+        {
+            _worktreeRequestIds.Remove(key);
+            throw;
+        }
+
+        if (!result.RetryCreation)
+        {
+            _worktreeRequestIds.Remove(key);
+        }
+
+        if (!string.IsNullOrWhiteSpace(result.SessionId))
+        {
+            if (result.Bound)
+            {
+                ShowToast("已在工作树中创建会话");
+            }
+            else
+            {
+                // Partial success is a value, not a failure: the session exists, only the directory entry
+                // (or the binding) failed. Opening it is still better than hiding it behind an error toast.
+                ShowToast("会话已创建，但未进入工作树");
+                ErrorMessage = DescribeWorktreePartial(result, worktreeId);
+            }
+
+            return result.SessionId!;
+        }
+
+        var code = string.IsNullOrWhiteSpace(result.CauseCode) ? "WORKTREE_SESSION_FAILED" : result.CauseCode!;
+        throw new DshRemoteException(code, DescribeWorktreeFailure(code, result.Error));
+    }
+
+    /// <summary>True when this blank row belongs to the checkout the user picked for the next Session.</summary>
+    private static bool SessionMatchesTarget(
+        SessionListViewModel session,
+        WorkspaceGroupViewModel group,
+        SessionTargetViewModel? target)
+    {
+        if (target is { WorktreeId: { } worktreeId })
+        {
+            return string.Equals(session.WorktreeId, worktreeId, StringComparison.Ordinal) ||
+                   WorkspacePath.Same(session.Summary.Cwd, target.Path);
+        }
+
+        if (session.IsInWorktree)
+        {
+            return false;
+        }
+
+        // Main checkout: same directory as the Workspace. A differing cwd is a worktree/subdirectory and
+        // must not be reused for a main-checkout session.
+        return !session.IsOutsidePrimary &&
+               (string.IsNullOrWhiteSpace(group.Path) ||
+                string.IsNullOrWhiteSpace(session.Summary.Cwd) ||
+                WorkspacePath.Same(session.Summary.Cwd, group.Path));
+    }
+
+    private static string DescribeWorktreeFailure(string code, string? serverMessage) => code switch
+    {
+        "WORKTREE_FORGE_UNAVAILABLE" =>
+            "Forge 未启用：请在桌面端「插件 → 实验性插件 → Change requests & worktrees」启用后重试。",
+        "WORKTREE_SESSION_BUSY" => "已有一个工作树会话正在创建，请稍后重试。",
+        "WORKTREE_STATE_CONFLICT" => "工作树状态已变化，请刷新后重试。",
+        "WORKTREE_MUTATION_BUSY" => "工作树正在被其他操作修改，请稍后重试。",
+        "WORKTREE_NOT_FOUND" => "工作树不存在或已被移除，请刷新列表。",
+        "WORKSPACE_NOT_GIT_REPOSITORY" => "该工作区不是 Git 仓库，无法创建到工作树。",
+        "GIT_NOT_INSTALLED" => "桌面端未安装 Git，无法创建到工作树。",
+        _ => string.IsNullOrWhiteSpace(serverMessage) ? "工作树会话创建失败。" : serverMessage!
+    };
+
+    private static string DescribeWorktreePartial(DshWorktreeSessionCreation result, string worktreeId)
+    {
+        var reason = string.IsNullOrWhiteSpace(result.Error)
+            ? (string.IsNullOrWhiteSpace(result.CauseCode) ? "未知原因" : result.CauseCode)
+            : result.Error;
+        return $"会话已创建，但未能进入工作树 {worktreeId}（{reason}）。" +
+               (result.RetryCreation ? "可再点一次「新建会话」重试。" : "请回到桌面端检查该工作树。");
     }
 
     private async Task ArchiveSessionAsync(SessionListViewModel item)
@@ -2062,6 +2484,12 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             // was. No back stack and no return affordance: coming back lands in the session's own
             // workspace, and the previous one is one picker tap away.
             SelectWorkspaceForSession(item.SessionId);
+
+            // The chat header must say which checkout this conversation actually edits; the list row is
+            // already labelled, but the user may never look back after opening.
+            var group = FindGroupForSession(item.SessionId);
+            var worktree = group?.FindWorktree(item.SessionId, item.Summary.Cwd);
+            session.SetLocation(group?.Path, worktree?.WorktreeId, worktree?.DisplayBranch, worktree?.Path);
 
             // Acting on a row ends the "what did I miss" view: leaving its cross-workspace filter on
             // would hide the switch and return the user to a list that belongs to no workspace.
@@ -2230,20 +2658,22 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         WorkspaceGroups.Clear();
         WorkspaceChoices.Clear();
         SelectedWorkspaceGroup = null;
+        SelectedWorkspaceArchivedSessions.Clear();
         _pendingOpenSessionId = null;
         _hiddenSubagentSessionIds.Clear();
         _archivedSessionIds.Clear();
         _sessionsWithSentPrompt.Clear();
         _allSessionsById.Clear();
         _workspaceTitleBySessionId.Clear();
+        ResetWorktreeState();
         _hub.UpdateSessionCatalog(
             new Dictionary<string, SessionSummary>(StringComparer.Ordinal),
             new Dictionary<string, string?>(StringComparer.Ordinal));
         _ = Profiles.MarkDisconnectedAsync();
-        Raise(
-            nameof(HasSessions),
-            nameof(SessionsSummary),
-            nameof(IsSessionsEmpty));
+        Raise(nameof(HasSessions));
+        // The picker was already null on a cold start, so its setter would not rebuild: do it explicitly
+        // after the direct Sessions.Clear() above.
+        RebuildVisibleSessions();
         IsConnected = false;
         IsConnecting = false;
         IsReconnecting = false;
@@ -2390,7 +2820,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private void OnSettingsChanged()
     {
-        Raise(nameof(CanConnect), nameof(IsSessionsEmpty));
+        Raise(nameof(CanConnect));
         RefreshPairingPreview();
     }
 

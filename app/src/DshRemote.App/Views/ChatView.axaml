@@ -70,13 +70,21 @@
                             HorizontalAlignment="Stretch"
                             HorizontalContentAlignment="Stretch"
                             VerticalAlignment="Center">
-          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="4">
+          <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4">
             <TextBlock Text="{Binding Title}"
                        Classes="arc-label"
                        TextTrimming="CharacterEllipsis"
                        MaxLines="1"
                        VerticalAlignment="Center" />
-            <TextBlock Grid.Column="1"
+            <!-- Which checkout this conversation edits. A worktree Session keeps its Workspace id, so
+                 without this badge the user could believe they are editing the main checkout. -->
+            <acc:ArcBadge Grid.Column="1"
+                          Content="{Binding LocationBadgeText}"
+                          Tone="Neutral"
+                          IsVisible="{Binding HasLocationBadge}"
+                          ToolTip.Tip="{Binding LocationTooltip}"
+                          VerticalAlignment="Center" />
+            <TextBlock Grid.Column="2"
                        Text="▾"
                        Classes="arc-caption"
                        VerticalAlignment="Center" />

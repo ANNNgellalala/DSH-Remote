@@ -77,7 +77,9 @@ public sealed class WorkspaceVisibilityTests : IDisposable
 
         vm.SelectedWorkspaceGroup = arc;
         Assert.Equal(ArcWorkspaceId, vm.SelectedWorkspaceGroup?.WorkspaceId);
-        Assert.True(vm.IsSessionsEmpty);
+        Assert.Equal(SessionListSurface.WorkspaceEmpty, vm.ListSurface);
+        Assert.True(vm.ShowWorkspaceEmpty);
+        Assert.Empty(vm.VisibleSessions);
         Assert.Equal("暂无会话", vm.SessionsSummary);
     }
 

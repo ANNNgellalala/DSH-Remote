@@ -43,7 +43,7 @@
                 </Border>
                 <TextBlock Grid.Row="1"
                            Grid.ColumnSpan="4"
-                           Text="{Binding PathText}"
+                           Text="{Binding WorkspaceSubtitle}"
                            Classes="arc-caption"
                            IsVisible="{Binding HasPath}"
                            TextTrimming="CharacterEllipsis" />
@@ -105,6 +105,31 @@
                        CommandParameter="{Binding SelectedWorkspaceGroup}"
                        IsVisible="{Binding SelectedWorkspaceGroup.CanCreateSession}" />
       </Grid>
+
+      <!-- Worktree target picker: only shown when the desktop plugin reports a usable worktree, so a
+           host without the plugin keeps the old single-button toolbar. -->
+      <StackPanel Spacing="4" IsVisible="{Binding HasWorktreeTargets}">
+        <TextBlock Text="新建会话位置" Classes="arc-caption" />
+        <ComboBox ItemsSource="{Binding SessionTargets}"
+                  SelectedItem="{Binding SelectedSessionTarget, Mode=TwoWay}"
+                  HorizontalAlignment="Stretch"
+                  ToolTip.Tip="{Binding SelectedSessionTarget.Tooltip}">
+          <ComboBox.ItemTemplate>
+            <DataTemplate>
+              <StackPanel Spacing="1">
+                <TextBlock Text="{Binding DisplayText}"
+                           Classes="arc-label"
+                           TextTrimming="CharacterEllipsis"
+                           MaxLines="1" />
+                <TextBlock Text="{Binding Subtitle}"
+                           Classes="arc-caption"
+                           TextTrimming="CharacterEllipsis"
+                           MaxLines="1" />
+              </StackPanel>
+            </DataTemplate>
+          </ComboBox.ItemTemplate>
+        </ComboBox>
+      </StackPanel>
 
       <Border Classes="notice-bar" IsVisible="{Binding HasToast}">
         <Grid ColumnDefinitions="*,Auto">
@@ -244,7 +269,11 @@
     </StackPanel>
 
     <!-- Sessions of the selected workspace + its archived bucket -->
-    <ScrollViewer x:Name="SessionScroll" Grid.Row="2" VerticalScrollBarVisibility="Auto" Margin="16,2,16,18">
+    <ScrollViewer x:Name="SessionScroll"
+                  Grid.Row="2"
+                  VerticalScrollBarVisibility="Auto"
+                  Margin="16,2,16,18"
+                  IsVisible="{Binding ShowSessionList}">
       <StackPanel Spacing="8">
 
         <ItemsControl ItemsSource="{Binding VisibleSessions}">
@@ -295,13 +324,25 @@
                                   Margin="8,0,0,0"
                                   VerticalAlignment="Center"
                                   IsVisible="{Binding HasStateBadge}" />
-                    <TextBlock Grid.Row="1"
-                               Grid.Column="2"
-                               Text="{Binding CwdText}"
-                               Classes="arc-caption"
-                               TextTrimming="CharacterEllipsis"
-                               MaxLines="1"
-                               VerticalAlignment="Center" />
+                    <Grid Grid.Row="1"
+                          Grid.Column="2"
+                          ColumnDefinitions="Auto,*"
+                          ColumnSpacing="6"
+                          VerticalAlignment="Center">
+                      <!-- Where the session runs: worktree branch, or "非主目录" when the desktop has no
+                           plugin but cwd differs from the workspace. Both prevent "this edits main". -->
+                      <acc:ArcBadge Content="{Binding LocationBadgeText}"
+                                    Tone="Neutral"
+                                    IsVisible="{Binding HasLocationBadge}"
+                                    ToolTip.Tip="{Binding LocationTooltip}"
+                                    VerticalAlignment="Center" />
+                      <TextBlock Grid.Column="1"
+                                 Text="{Binding CwdText}"
+                                 Classes="arc-caption"
+                                 TextTrimming="CharacterEllipsis"
+                                 MaxLines="1"
+                                 VerticalAlignment="Center" />
+                    </Grid>
                     <StackPanel Grid.Row="1"
                                 Grid.Column="3"
                                 Orientation="Horizontal"
@@ -329,7 +370,7 @@
         </ItemsControl>
 
         <!-- Archived sessions of this workspace (collapsed by default) -->
-        <StackPanel Spacing="6" IsVisible="{Binding HasSelectedWorkspaceArchived}">
+        <StackPanel Spacing="6" IsVisible="{Binding ShowArchivedBucket}">
           <Button Classes="tool-toggle" Command="{Binding ToggleArchivedCommand}">
             <StackPanel Orientation="Horizontal" Spacing="6">
               <TextBlock Text="{Binding ArchivedChevron}" Classes="arc-caption" />
@@ -372,7 +413,7 @@
 
     <!-- Empty state -->
     <StackPanel Grid.Row="2"
-                IsVisible="{Binding IsSessionsEmpty}"
+                IsVisible="{Binding ShowWorkspaceEmpty}"
                 VerticalAlignment="Center"
                 HorizontalAlignment="Center"
                 Spacing="10"
@@ -395,7 +436,7 @@
 
     <!-- Unread filter is on and nothing in this workspace matches -->
     <StackPanel Grid.Row="2"
-                IsVisible="{Binding IsUnreadFilterEmpty}"
+                IsVisible="{Binding ShowUnreadFilterEmpty}"
                 VerticalAlignment="Center"
                 HorizontalAlignment="Center"
                 Spacing="10"

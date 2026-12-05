@@ -442,6 +442,33 @@ internal static class DshArgs
         return Serialize(new Dictionary<string, object?> { ["request"] = request });
     }
 
+    // ---- Worktree: Typert remote methods wrap their sole parameter as `input` -----------------------
+
+    /// <summary><c>worktreeManager/readWorkspaceNavigation</c> → <c>{"input":{workspaceId}}</c>.</summary>
+    public static JsonElement WorktreeNavigation(string workspaceId) =>
+        Serialize(new Dictionary<string, object?>
+        {
+            ["input"] = new Dictionary<string, object?>
+            {
+                ["workspaceId"] = RequireArgument(workspaceId, nameof(workspaceId))
+            }
+        });
+
+    /// <summary>
+    /// <c>worktreeManager/createWorktreeSession</c> → <c>{"input":{workspaceId,worktreeId,requestId}}</c>.
+    /// The plugin keeps <c>requestId</c> stable for one user action, so retries reuse it.
+    /// </summary>
+    public static JsonElement CreateWorktreeSession(string workspaceId, string worktreeId, string requestId) =>
+        Serialize(new Dictionary<string, object?>
+        {
+            ["input"] = new Dictionary<string, object?>
+            {
+                ["workspaceId"] = RequireArgument(workspaceId, nameof(workspaceId)),
+                ["worktreeId"] = RequireArgument(worktreeId, nameof(worktreeId)),
+                ["requestId"] = RequireArgument(requestId, nameof(requestId))
+            }
+        });
+
     private static readonly HashSet<string> ImageMediaTypes = new(StringComparer.Ordinal)
     {
         "image/png", "image/jpeg", "image/webp", "image/gif"
