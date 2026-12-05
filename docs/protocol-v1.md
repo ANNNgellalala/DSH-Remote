@@ -719,6 +719,42 @@ PUT  /__relay/auto-approve        # POST 等价
   在变更后再读一次 baseline，返回完整 `DshWorkspaceState`。
 - 错误码原样保留（`workspace/session-active` 表示会话仍在运行，需 `stopActivity:true` 或先 stop）。
 
+### 6.2.1 工作树（可选桌面插件 `worktreeManager`）
+
+装了 `@cerbur/clutch-dsh-worktree` 的桌面会把工作树能力注册成 Typert Remote 命名空间
+`worktreeManager`（不是 DSH 核心端点；没装插件的宿主返回 404）。手机是 owner Peer，直接走同一套
+`POST /api/<ns>/<method>`；relay 原样透传，无需新增端点。
+
+请求的参数名是 `input`（Typert 单参数约定），不是 `request`：
+
+```json
+// worktreeManager/readWorkspaceNavigation
+{"args":{"input":{"workspaceId":"ws-uuid"}}}
+
+// worktreeManager/createWorktreeSession（requestId 为同一次用户操作的幂等键）
+{"args":{"input":{"workspaceId":"ws-uuid","worktreeId":"wt_…","requestId":"<uuid>"}}}
+```
+
+响应是两层 `{ok,value}`（`RemoteResult<WorktreeRemoteResult<T>>`）：
+
+```jsonc
+{"ok":true,"value":{"ok":true,"value":{
+  "worktrees":[{"worktreeId":"wt_…","workspaceId":"ws-uuid","absolutePath":"D:\\repo\\.agents\\worktrees\\…",
+                "branch":"dsh/login","status":"active","health":"ready","source":"plugin"}],
+  "bindings":[{"workspaceId":"ws-uuid","worktreeId":"wt_…","sessionId":"session-…","status":"active"}],
+  "gitState":{"ok":true,"value":{"currentBranch":"main"}},
+  "checkout":{"gitRootPath":"D:\\repo","workspacePath":"D:\\repo"}
+}}}
+```
+
+- 领域失败保留插件错误码（外层或内层 `ok:false`）：`WORKTREE_FORGE_UNAVAILABLE`、
+  `WORKTREE_SESSION_BUSY`、`WORKTREE_STATE_CONFLICT`、`WORKSPACE_NOT_GIT_REPOSITORY` 等。
+  `gateway/endpoint-unavailable`（HTTP 404）表示宿主没有该命名空间，应隐藏工作树 UI，而不是当作断线。
+- `createWorktreeSession` 返回 `{sessionId, bound, retryCreation?, error?, causeCode?}`；会话可能已创建但
+  `bound:false`（目录进入/绑定失败），调用方要打开会话并提示，而不是当作完全失败。
+- 不要用 `session/create {cwd}` 代替：worktree 会话需要插件的 Forge 目录覆盖与
+  `bindSession` 事务，裸 cwd 创建不会产生绑定（且会丢失 Workspace 归属语义）。
+
 ### 6.3 图片发送（prompt content）
 
 `session/prompt` 的 `content` 支持图片块（`data` 是 base64，支持 png/jpeg/webp/gif，`name` 可选）：

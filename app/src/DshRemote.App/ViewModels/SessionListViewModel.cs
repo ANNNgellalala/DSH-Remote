@@ -18,6 +18,8 @@ public sealed class SessionListViewModel : ObservableObject
     private SessionSummary _summary;
     private SessionAttentionState _state = SessionAttentionState.Idle;
     private string _pendingText = string.Empty;
+    private string? _workspacePath;
+    private DshWorktree? _worktree;
 
     public SessionListViewModel(
         SessionSummary summary,
@@ -133,6 +135,11 @@ public sealed class SessionListViewModel : ObservableObject
             };
             var updated = UpdatedText;
             var parts = new List<string> { Title };
+            if (HasLocationBadge)
+            {
+                parts.Add(LocationBadgeText);
+            }
+
             if (state.Length > 0)
             {
                 parts.Add(state);
@@ -188,7 +195,14 @@ public sealed class SessionListViewModel : ObservableObject
             nameof(ModelText),
             nameof(UpdatedText),
             nameof(PendingText),
-            nameof(HasPending));
+            nameof(HasPending),
+            nameof(IsInWorktree),
+            nameof(IsOutsidePrimary),
+            nameof(HasLocationBadge),
+            nameof(LocationBadgeText),
+            nameof(LocationTooltip),
+            nameof(WorktreeId),
+            nameof(WorktreeBranch));
         return true;
     }
 
@@ -227,6 +241,70 @@ public sealed class SessionListViewModel : ObservableObject
     public string CwdText => ShortenPath(_summary.Cwd);
 
     public string CwdFull => _summary.Cwd ?? string.Empty;
+
+    // ---- Where the session actually runs -----------------------------------------------------------------
+    // A worktree Session keeps its Workspace id but runs in a different checkout, so the flat list must say
+    // so; without the plugin (or for an unmanaged directory) the same warning is derived from cwd alone.
+
+    /// <summary>Attaches the current workspace path and, when known, the managed worktree of this session.</summary>
+    public void SetLocation(string? workspacePath, DshWorktree? worktree)
+    {
+        var pathChanged = !string.Equals(_workspacePath, workspacePath, StringComparison.Ordinal);
+        var worktreeChanged = !string.Equals(_worktree?.WorktreeId, worktree?.WorktreeId, StringComparison.Ordinal) ||
+                              !string.Equals(_worktree?.DisplayBranch, worktree?.DisplayBranch, StringComparison.Ordinal);
+        if (!pathChanged && !worktreeChanged)
+        {
+            return;
+        }
+
+        _workspacePath = workspacePath;
+        _worktree = worktree;
+        RaiseLocation();
+    }
+
+    public bool IsInWorktree => _worktree is not null;
+
+    public string? WorktreeId => _worktree?.WorktreeId;
+
+    public string WorktreeBranch => _worktree?.DisplayBranch ?? string.Empty;
+
+    /// <summary>cwd is not the Workspace directory and the plugin did not attribute it to a worktree.</summary>
+    public bool IsOutsidePrimary =>
+        !IsInWorktree &&
+        !string.IsNullOrWhiteSpace(_workspacePath) &&
+        !string.IsNullOrWhiteSpace(_summary.Cwd) &&
+        !WorkspacePath.Same(_summary.Cwd, _workspacePath);
+
+    /// <summary>Rows outside the main checkout get a badge even on hosts without the worktree plugin.</summary>
+    public bool HasLocationBadge => IsInWorktree || IsOutsidePrimary;
+
+    /// <summary>"工作树 · dsh/login" / "非主目录". Kept short: the branch is the useful part on a phone.</summary>
+    public string LocationBadgeText
+    {
+        get
+        {
+            if (IsInWorktree)
+            {
+                return WorktreeBranch.Length == 0 ? "工作树" : "工作树 · " + WorktreeBranch;
+            }
+
+            return IsOutsidePrimary ? "非主目录" : string.Empty;
+        }
+    }
+
+    public string LocationTooltip => IsInWorktree
+        ? (_worktree!.Path.Length == 0 ? LocationBadgeText : _worktree!.Path)
+        : CwdFull;
+
+    private void RaiseLocation() => Raise(
+        nameof(IsInWorktree),
+        nameof(IsOutsidePrimary),
+        nameof(HasLocationBadge),
+        nameof(LocationBadgeText),
+        nameof(LocationTooltip),
+        nameof(WorktreeId),
+        nameof(WorktreeBranch),
+        nameof(AutomationName));
 
     public bool HasModel => !string.IsNullOrWhiteSpace(_summary.Model);
 

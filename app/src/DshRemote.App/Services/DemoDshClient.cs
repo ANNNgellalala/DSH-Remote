@@ -12,7 +12,7 @@ namespace DshRemote.App.Services;
 /// <c>step/*</c>) so the UI can be built, screenshotted and regression-tested without a live relay.
 /// Delete it once the real client is wired (or keep it behind the "demo" pairing host).
 /// </summary>
-public sealed class DemoDshClient : IDshClient, ISessionFollowClient, IInteractionClient, IWorkspaceClient, IImageClient, IHistoryPagingClient, IModelClient
+public sealed class DemoDshClient : IDshClient, ISessionFollowClient, IInteractionClient, IWorkspaceClient, IImageClient, IHistoryPagingClient, IModelClient, IWorktreeClient
 {
     private readonly object _gate = new();
     private readonly List<SessionSummary> _sessions = new();
@@ -23,6 +23,7 @@ public sealed class DemoDshClient : IDshClient, ISessionFollowClient, IInteracti
     private readonly Dictionary<string, Channel<SessionEventRecord>> _streams = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CancellationTokenSource> _runs = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<QueuedPrompt>> _queues = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DshWorkspaceWorktrees> _worktrees = new(StringComparer.Ordinal);
     private readonly HashSet<string> _demoLiveScheduled = new(StringComparer.Ordinal);
     private readonly Channel<DshApprovalRequest> _approvalStream = Channel.CreateUnbounded<DshApprovalRequest>();
     private readonly Channel<DshQuestionRequest> _questionStream = Channel.CreateUnbounded<DshQuestionRequest>();
@@ -783,7 +784,7 @@ public sealed class DemoDshClient : IDshClient, ISessionFollowClient, IInteracti
         var minute = 60_000L;
 
         AddSession("sess-demo-a1b2c3", "DSH Remote 手机端联调", @"D:\Code\VibeCoding\DSHRemote", "deepseek-v4.1-flash", running: true, updatedAt: now - 45 * 1000, modelSelection: new DshModelSelection("deepseek-official", "deepseek-v4.1-flash", "high"));
-        AddSession("sess-demo-d4e5f6", "Arc 主题在 Android 上的探针复现", @"D:\Code\VibeCoding\DSHRemote\_scratch\android-arc", "deepseek-v4.1-pro", running: false, updatedAt: now - 26 * minute, modelSelection: new DshModelSelection("deepseek-official", "deepseek-v4.1-pro", null));
+        AddSession("sess-demo-d4e5f6", "Arc 主题在 Android 上的探针复现", @"D:\Code\VibeCoding\Arc.Avalonia\.agents\worktrees\clutch\wt_demo_28165e35", "deepseek-v4.1-pro", running: false, updatedAt: now - 26 * minute, modelSelection: new DshModelSelection("deepseek-official", "deepseek-v4.1-pro", null));
         AddSession("sess-demo-7890ab", "账单 App 构建体积优化", @"D:\Code\VibeCoding\我的账单APP", "deepseek-v4.1-flash", running: false, updatedAt: now - 3 * 60 * minute, modelSelection: new DshModelSelection("deepseek-official", "deepseek-v4.1-flash", "high"));
         AddSession("sess-demo-0f1e2d", null, @"C:\Users\dev\scratch", null, running: false, updatedAt: now - 2 * 24 * 60 * minute, blank: true);
         AddSession(
@@ -930,6 +931,25 @@ public sealed class DemoDshClient : IDshClient, ISessionFollowClient, IInteracti
                 now - 3 * 60 * minute,
                 now - 3 * 60 * minute)
         });
+
+        // Worktree demo: one managed checkout in Arc.Avalonia, already bound to the probe session. The
+        // phone should show the branch on both the row and the chat header without any desktop round-trip.
+        var demoWorktree = new DshWorktree(
+            "wt_demo_28165e35",
+            "ws-demo-arc",
+            @"D:\Code\VibeCoding\Arc.Avalonia\.agents\worktrees\clutch\wt_demo_28165e35",
+            "dsh/demo-theme",
+            "active",
+            "plugin",
+            "main",
+            "ready");
+        _worktrees["ws-demo-arc"] = new DshWorkspaceWorktrees(
+            "ws-demo-arc",
+            new[] { demoWorktree },
+            new[] { new DshWorktreeBinding("ws-demo-arc", demoWorktree.WorktreeId, "sess-demo-d4e5f6", "active") },
+            @"D:\Code\VibeCoding\Arc.Avalonia",
+            @"D:\Code\VibeCoding\Arc.Avalonia",
+            "main");
 
         // M5 demo images: a user prompt with an attached screenshot and a tool result that carries one.
         SeedEvent("sess-demo-d4e5f6", "turn/start", "{\"turn\":2}", ref t2);
@@ -1114,11 +1134,63 @@ public sealed class DemoDshClient : IDshClient, ISessionFollowClient, IInteracti
         }
     }
 
+    // ------------------------------------------------------------------------------------------------
+    // IWorktreeClient: one managed checkout in the demo so the list labels and target picker are visible
+    // in --demo / screenshots without a desktop plugin.
+    // ------------------------------------------------------------------------------------------------
+
+    public Task<DshWorkspaceWorktrees> GetWorkspaceWorktreesAsync(
+        string workspaceId,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        lock (_gate)
+        {
+            return Task.FromResult(
+                _worktrees.TryGetValue(workspaceId, out var navigation)
+                    ? navigation
+                    : DshWorkspaceWorktrees.Empty(workspaceId));
+        }
+    }
+
+    public async Task<DshWorktreeSessionCreation> CreateWorktreeSessionAsync(
+        string workspaceId,
+        string worktreeId,
+        string requestId,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        DshWorkspaceWorktrees? navigation;
+        DshWorktree? worktree;
+        lock (_gate)
+        {
+            _worktrees.TryGetValue(workspaceId, out navigation);
+            worktree = navigation?.Worktrees.FirstOrDefault(item => item.WorktreeId == worktreeId);
+        }
+
+        if (worktree is null || !worktree.IsAvailable)
+        {
+            return new DshWorktreeSessionCreation(null, false, false, "worktree is not available", "WORKTREE_NOT_FOUND");
+        }
+
+        var sessionId = await CreateSessionAsync(workspaceId, worktree.Path, cancellationToken).ConfigureAwait(false);
+        lock (_gate)
+        {
+            _worktrees[workspaceId] = navigation! with
+            {
+                Bindings = navigation.Bindings
+                    .Concat(new[] { new DshWorktreeBinding(workspaceId, worktreeId, sessionId, "active") })
+                    .ToList()
+            };
+        }
+
+        return new DshWorktreeSessionCreation(sessionId, true);
+    }
+
     public Task<DshImageData> GetImageAsync(
         string sessionId,
         DshImageRef image,
-        CancellationToken cancellationToken = default)
-    {
+        CancellationToken cancellationToken = default)    {
         byte[]? bytes = null;
         lock (_gate)
         {

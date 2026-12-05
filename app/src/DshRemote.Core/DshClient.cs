@@ -98,7 +98,7 @@ public sealed class DshClientOptions
 public sealed partial class DshClient
     : IDshClient, ISessionFollowClient, IInteractionClient, IInteractionCancellationClient, IWorkspaceClient,
       IImageClient, IHistoryPagingClient, ISessionSummaryClient, ISessionDetailClient, ISessionBaselineClient,
-      IModelClient
+      IModelClient, IWorktreeClient
 {
     private static readonly TimeSpan MinReconnectPause = TimeSpan.FromMilliseconds(1);
 

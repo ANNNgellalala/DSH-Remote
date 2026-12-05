@@ -253,6 +253,28 @@ public static SessionAttentionState Evaluate(
 
 因此 `SettingsViewModel` 不新增字段，`settings.json` 结构不变（见 §12 的 P1.5 状态）。
 
+### 6.5 列表面互斥（2026-12-02）
+
+行区域只有一种「面」，由 `MainViewModel` 的单一枚举 `SessionListSurface` 决定；XAML 绑定的是它的
+三个派生布尔，因此**结构上不可能**同时出现两层（此前「空工作区提示」与「跨工作区待查看列表」各自
+独立绑定，选中空工作区时两个条件同时为真，提示文字就浮在行上）：
+
+| 条件 | 面 | 可见节点 |
+|---|---|---|
+| `VisibleSessions.Count > 0`，或当前工作区有已归档会话 | `Content` | ScrollViewer |
+| 未开启待查看筛选，且无行、无归档 | `WorkspaceEmpty` | 「这个工作区还没有会话」 |
+| 开启待查看筛选，且无行 | `UnreadEmpty` | 「没有待查看的会话」 |
+
+规则：
+
+- 面只由**实际渲染的行**决定，**不读取 `Page`、`IsListingSessions`**：页面切换、刷新、30 s 轮询都只能
+  通过重建投影改变面，不会把旧空态重新叠到列表上；
+- 待查看视图是跨工作区的，选中工作区的「已归档」区块在该视图下隐藏，两个范围不混；
+- 进入筛选后最后一条未读被读掉 → 面切到 `UnreadEmpty`，由「显示全部」返回；
+- `VisibleSessions` 只在 `RebuildVisibleSessions()` 中写入，因此面只有一个重算点；
+- 回归测试：`app/tests/DshRemote.App.Tests/SessionListSurfaceTests.cs`（策略矩阵、空白工作区 + 待查看、
+  页面切换、空筛选、退出筛选）。
+
 ## 7. 通知
 
 ### 7.1 完成通知带 sessionId（已在 P1 之前修好）

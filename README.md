@@ -981,6 +981,16 @@ SHA-256 `b6a3ed41…06880e4946`）。口令/指纹/备份要求/迁移步骤见 
   Desktop / Android 构建 0 warning 0 error；上传 HTTP 201，网关回读 sha256 与本地一致；
   桌面 `--demo` 实拍四种状态截图见 [docs/design/session-states](docs/design/session-states)。
 - 设计与实现：[docs/session-states.md](docs/session-states.md)、[docs/session-states-ui.md](docs/session-states-ui.md)。
+## 2026-12-02 v1.9.3：修复空白工作区的空态浮在待查看列表上
+
+- **现象**：在空白工作区点「N 个待查看」后，「这个工作区还没有会话」的提示浮在跨工作区未读列表上；切到设置/桌面再回来依旧。
+- **根因**：列表页的空态与列表各自独立绑定：`IsSessionsEmpty` 只看当前选中工作区，`VisibleSessions` 在待查看模式下却是跨工作区的；两个条件同时为真时两个 UI 叠在同一个 `Grid.Row`，后声明且透明背景的提示就压在行上。空态谓词还带 `Page`/`IsListingSessions`，页面切换会把它重新求成 true。
+- **修复**：新增单一枚举 `SessionListSurface`（`Content` / `WorkspaceEmpty` / `UnreadEmpty`），XAML 只绑定它的三个派生布尔，结构上不可能同时出现两层；面只由实际渲染的行决定，不再读取 `Page`/`IsListingSessions`；待查看视图下隐藏当前工作区的「已归档」区块；`VisibleSessions` 只在 `RebuildVisibleSessions()` 写入，面只有一个重算点。删除 `IsSessionsEmpty` / `IsVisibleSessionsEmpty` / `IsUnreadFilterEmpty` 及 9 处手写 Raise，并在 `ApplySessionData`、断线重置处补显式重建。
+- **验证**：App **163/163**、Core **182/182**；Desktop 与 Android Release 构建通过；新增 `SessionListSurfaceTests` 10 例（策略矩阵、空白工作区 + 待查看、页面切换、空筛选、退出筛选）。
+- **发布**：`dist/apk/dshremote-1.9.3-52-arm64-release.apk`（36,653,664 B / 34.96 MiB，versionName 1.9.3 / versionCode 52，sha256 `448c7bee83fa5cf9b4dab767942aed6dee57b4e36cc92ac38b62195258fc6abc`，证书 `CN=DSH Remote` / `b6a3ed41…`，`apksigner verify` 通过）；直链
+  <https://remotedsh.duckdns.org:9443/__gateway/resources/dsh-remote/dshremote-1.9.3-52-arm64-release.apk>。
+  网关 `dsh-remote` 保留 1.9.3 / 1.9.2 / 1.9.0 三版（剪掉 1.8.8）；上传 HTTP 201，服务器回读 sha256 与本地一致，identity `download.latest` 已切到 1.9.3。
+
 ## 2026-12-02 会话页移除「↓ 最新」浮标
 
 - **现象**：右下角浮动按钮「↓ 最新」悬在正文上方，正好压住答案最后几行（真机截图中遮住"……混在了一起"那一段）；它唯一的作用是滚到底部，而"继续往下划"本来就能到底。
@@ -991,6 +1001,31 @@ SHA-256 `b6a3ed41…06880e4946`）。口令/指纹/备份要求/迁移步骤见 
   <https://remotedsh.duckdns.org:9443/__gateway/resources/dsh-remote/dshremote-1.9.2-51-arm64-release.apk>。
   网关 `dsh-remote` 保留 1.9.2 / 1.9.0 / 1.8.8 三版；服务器回读 sha256 与本地一致，下载页最新卡片已切到 1.9.2。
 - **版本号**：1.9.1-50 只在本地构建过、从未上传，故本次直接发 1.9.2-51，保证网关与手机的 versionCode 单调。
+
+## 2026-12-05 工作树（Worktree）适配：看得见 + 选得中（未发布）
+
+桌面装了 `@cerbur/clutch-dsh-worktree` 后，同一 Workspace 的会话可以跑在不同 Git worktree 里：会话
+`workspaceId` 不变、cwd 变成 worktree 目录，插件 sidecar 记录绑定。手机此前只显示 Workspace，看不到
+"实际在哪个 checkout"，也无法在 worktree 里新建会话。
+
+- **L1 只读可见**：读取插件的 `worktreeManager/readWorkspaceNavigation`（每 Workspace 一次，4 s 超时、
+  20 s TTL）。Workspace 选择器显示「· N 个工作树」；会话行与聊天头显示「工作树 · 分支」徽标，tooltip
+  给出完整路径。没装插件/旧宿主/非 Git 仓库时自动退化，只按 `cwd != workspace.path` 显示「非主目录」，
+  因此"以为在主目录"的误导在没有插件时也消失。
+- **L2 新建目标选择**：有可用 worktree 时，列表工具栏出现「新建会话位置」（主目录 / 各 worktree 分支）。
+  worktree 目标调用插件自己的 `createWorktreeSession`（`requestId` 幂等，传输失败复用；部分成功
+  `bound:false` 仍打开会话并告警），**不用** `session/create {cwd}` 抄近路——裸 cwd 不会产生 Forge 记录与
+  绑定。主目录/工作树的空白会话分开复用，草稿不会被带进另一个 checkout。
+- **Forge 未启用**：`WORKTREE_FORGE_UNAVAILABLE` 时提示到桌面「插件 → 实验性插件 → Change requests &
+  worktrees」启用；手机不自动开 Forge。
+- **不做**：附加根（multi-root-workspace）相关功能；手机端创建/导入/清理/删除 worktree、改分支或权限。
+  relay 无需改动：`/api/worktreeManager/*` 和普通 `/api` 一样被透传，owner Peer 由 DSH remote-access 放行。
+- **验证**：Core **198/198**（新增 `WorktreeClientTests` 7 条）、App **169/169**（新增 `WorktreeFlowTests`
+  6 条）；Desktop 含 XAML 编译 0 warning 0 error；`--demo` 实拍
+  [列表](docs/design/worktree/list-worktree.png)、[聊天头](docs/design/worktree/chat-header.png)。
+- **待办**：真实桌面插件的 live 调用（本机 relay 未在本次会话监听 8443）与真机验收；发布 APK 时补发布记录。
+- 设计/契约/边界：[docs/worktree-remote.md](docs/worktree-remote.md)；协议示例：
+  [docs/protocol-v1.md §6.2.1](docs/protocol-v1.md)。
 
 ## 许可证
 

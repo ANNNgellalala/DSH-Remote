@@ -53,6 +53,10 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
     private int _pendingInputCount;
     private string _draft = string.Empty;
     private string _title;
+    private string? _workspacePath;
+    private string? _worktreeId;
+    private string? _worktreeBranch;
+    private string? _worktreePath;
     private string _errorMessage = string.Empty;
     private string _followStatusText = string.Empty;
     private long _lastSeq;
@@ -546,6 +550,61 @@ public sealed class SessionViewModel : ObservableObject, IAsyncDisposable
     public bool HasCwd => !string.IsNullOrWhiteSpace(_summary.Cwd);
 
     public string CwdText => _summary.Cwd ?? string.Empty;
+
+    // ---- Where this session runs (worktree plugin, or the cwd-only fallback) ---------------------
+
+    /// <summary>Attaches the workspace path plus, when the desktop reported one, the managed worktree.</summary>
+    public void SetLocation(string? workspacePath, string? worktreeId, string? worktreeBranch, string? worktreePath)
+    {
+        if (string.Equals(_workspacePath, workspacePath, StringComparison.Ordinal) &&
+            string.Equals(_worktreeId, worktreeId, StringComparison.Ordinal) &&
+            string.Equals(_worktreeBranch, worktreeBranch, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _workspacePath = workspacePath;
+        _worktreeId = worktreeId;
+        _worktreeBranch = worktreeBranch;
+        _worktreePath = worktreePath;
+        Raise(
+            nameof(IsInWorktree),
+            nameof(IsOutsidePrimary),
+            nameof(HasLocationBadge),
+            nameof(LocationBadgeText),
+            nameof(LocationTooltip),
+            nameof(WorktreeBranch));
+    }
+
+    public bool IsInWorktree => !string.IsNullOrWhiteSpace(_worktreeId);
+
+    /// <summary>cwd is not the Workspace directory and no worktree was attributed (plugin absent).</summary>
+    public bool IsOutsidePrimary =>
+        !IsInWorktree &&
+        !string.IsNullOrWhiteSpace(_workspacePath) &&
+        !string.IsNullOrWhiteSpace(_summary.Cwd) &&
+        !WorkspacePath.Same(_summary.Cwd, _workspacePath);
+
+    public bool HasLocationBadge => IsInWorktree || IsOutsidePrimary;
+
+    public string WorktreeBranch => _worktreeBranch ?? string.Empty;
+
+    public string LocationBadgeText
+    {
+        get
+        {
+            if (IsInWorktree)
+            {
+                return WorktreeBranch.Length == 0 ? "工作树" : "工作树 · " + WorktreeBranch;
+            }
+
+            return IsOutsidePrimary ? "非主目录" : string.Empty;
+        }
+    }
+
+    public string LocationTooltip => IsInWorktree
+        ? (string.IsNullOrWhiteSpace(_worktreePath) ? LocationBadgeText : _worktreePath!)
+        : CwdText;
 
     public bool HasModel => !string.IsNullOrWhiteSpace(_summary.Model);
 
