@@ -103,6 +103,10 @@ checkout，也无法在 worktree 中新建会话；本适配补齐这两点。
 - `DshRemote.App.Tests`：169/169（新增 `WorktreeFlowTests` 6 条：标签/目标、无插件 fallback、
   创建调用、传输失败复用 requestId、Forge 提示、部分成功提示）。
 - Desktop（含 XAML 编译）0 warning 0 error；`--demo` 实拍见 `docs/design/worktree/`。
+- **发布**：`dist/apk/dshremote-1.10.0-53-arm64-release.apk`（36,665,952 B / 34.97 MiB，versionCode 53，
+  sha256 `b2964b67…3385`，证书 `CN=DSH Remote` / `b6a3ed41…`）；直链
+  <https://remotedsh.duckdns.org:9443/__gateway/resources/dsh-remote/dshremote-1.10.0-53-arm64-release.apk>；
+  上传 HTTP 201，网关回读 sha256 一致。
 
 **尚未验证**：真实桌面插件的 live 调用（本机 relay 未在本次会话监听 8443）。发布前应按
 `docs/relay-config.md` 起 relay，用手机或 `curl` 直接调用一次
@@ -111,6 +115,6 @@ checkout，也无法在 worktree 中新建会话；本适配补齐这两点。
 
 ## 6. 后续
 
-1. 发布新 APK 时补一条 README 发布记录与下载直链。
+1. 后续版本沿用同一发布流程（`D:\keys\build-release-dshremote.ps1 -DisplayVersion … -VersionCode … -Publish`），并在 README 补记录。
 2. 真机验收：workspace 切换、worktree 徽标、目标选择、Forge 未启用提示、部分成功提示。
 3. 若插件后续提供稳定的"会话创建目标"查询/创建 API，可去掉对 `readWorkspaceNavigation` 具体字段的依赖。

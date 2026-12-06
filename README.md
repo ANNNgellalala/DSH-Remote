@@ -1002,7 +1002,7 @@ SHA-256 `b6a3ed41…06880e4946`）。口令/指纹/备份要求/迁移步骤见 
   网关 `dsh-remote` 保留 1.9.2 / 1.9.0 / 1.8.8 三版；服务器回读 sha256 与本地一致，下载页最新卡片已切到 1.9.2。
 - **版本号**：1.9.1-50 只在本地构建过、从未上传，故本次直接发 1.9.2-51，保证网关与手机的 versionCode 单调。
 
-## 2026-12-05 工作树（Worktree）适配：看得见 + 选得中（未发布）
+## 2026-12-05 工作树（Worktree）适配：看得见 + 选得中（v1.10.0）
 
 桌面装了 `@cerbur/clutch-dsh-worktree` 后，同一 Workspace 的会话可以跑在不同 Git worktree 里：会话
 `workspaceId` 不变、cwd 变成 worktree 目录，插件 sidecar 记录绑定。手机此前只显示 Workspace，看不到
@@ -1023,7 +1023,11 @@ SHA-256 `b6a3ed41…06880e4946`）。口令/指纹/备份要求/迁移步骤见 
 - **验证**：Core **198/198**（新增 `WorktreeClientTests` 7 条）、App **169/169**（新增 `WorktreeFlowTests`
   6 条）；Desktop 含 XAML 编译 0 warning 0 error；`--demo` 实拍
   [列表](docs/design/worktree/list-worktree.png)、[聊天头](docs/design/worktree/chat-header.png)。
-- **待办**：真实桌面插件的 live 调用（本机 relay 未在本次会话监听 8443）与真机验收；发布 APK 时补发布记录。
+- **发布**：`dist/apk/dshremote-1.10.0-53-arm64-release.apk`（36,665,952 B / 34.97 MiB，versionName 1.10.0 / versionCode 53，sha256 `b2964b671b184558a4eb31f78667169091bc71f5e44cc474955db446ae803385`，证书 `CN=DSH Remote` / `b6a3ed41…`，`apksigner verify` 通过）；直链
+  <https://remotedsh.duckdns.org:9443/__gateway/resources/dsh-remote/dshremote-1.10.0-53-arm64-release.apk>，
+  下载页 <https://remotedsh.duckdns.org:9443/__gateway/download>。上传 HTTP 201，网关回读 sha256 与本地一致；
+  `dsh-remote` 现保留 1.10.0-53 / 1.9.3-52 / 1.9.2-51（1.9.0-49 已按 keepVersions 清理）。
+- **待办**：真实桌面插件的 live 调用与真机验收（安装 1.10.0 后验证工作树徽标、目标选择、Forge 未启用提示）。
 - 设计/契约/边界：[docs/worktree-remote.md](docs/worktree-remote.md)；协议示例：
   [docs/protocol-v1.md §6.2.1](docs/protocol-v1.md)。
 
