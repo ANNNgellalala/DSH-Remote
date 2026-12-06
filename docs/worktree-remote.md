@@ -12,10 +12,10 @@ checkout，也无法在 worktree 中新建会话；本适配补齐这两点。
 | 层级 | 能力 | 状态 |
 |---|---|---|
 | **L1** | workspace 内显示 worktree 数量；会话行与聊天头显示「工作树 · 分支」；插件缺失时按 cwd 显示「非主目录」 | 已实现 |
-| **L2** | 「新建会话位置」选择器：主目录 / 某个可用 worktree；调用插件自己的创建事务 | 已实现 |
-| 非目标 | 手机端创建/导入/清理/删除 worktree、改附加根、改权限 | 不做 |
+| **L2** | 「新建会话位置」选择器：主目录 / 某个可用 worktree；调用插件自己的创建事务；**在手机上新建 worktree** | 已实现 |
+| 非目标 | 手机端导入/清理/删除 worktree、改附加根、改权限 | 不做 |
 
-截图：[列表](design/worktree/list-worktree.png)、[聊天头](design/worktree/chat-header.png)（桌面 `--demo`，演示数据）。
+截图：[列表](design/worktree/list-worktree.png)、[新建对话框](design/worktree/create-dialog.png)、[聊天头](design/worktree/chat-header.png)（桌面 `--demo`，演示数据）。
 
 ## 2. 桌面插件的远程契约
 
@@ -29,6 +29,10 @@ checkout，也无法在 worktree 中新建会话；本适配补齐这两点。
 {"args":{"input":{"workspaceId":"ws-uuid"}}}
 // createWorktreeSession（requestId 是同一次用户操作的幂等键）
 {"args":{"input":{"workspaceId":"ws-uuid","worktreeId":"wt_…","requestId":"<uuid>"}}}
+// listBranches / fetchRemoteBranches
+{"args":{"input":{"workspaceId":"ws-uuid"}}}
+// createWorktree（branch 是基线分支；newBranch 是新本地分支）
+{"args":{"input":{"workspaceId":"ws-uuid","branch":"refs/heads/main","newBranch":"dsh/1a2b3c4d"}}}
 ```
 
 响应是两层结果信封：
@@ -77,10 +81,22 @@ checkout，也无法在 worktree 中新建会话；本适配补齐这两点。
 - 空白会话复用按目标隔离：主目录的空白会话不会被 worktree 目标复用（反之亦然），避免把草稿带进
   另一个 checkout。
 
+### 3.2.1 新建工作树
+
+- 工具栏「＋ 工作树」打开页内对话框（不是 Popup，避免 Android 弹层卡死）：基线分支选择器（本地 +
+  已获取的远端分支，远端分支显示 `origin/main`）、新分支名（默认 `dsh/<8 hex>`）、「获取远端分支」。
+- 基线默认为当前分支；「获取远端分支」调用 `worktreeManager/fetchRemoteBranches`（桌面端联网，30 s 超时）。
+- 「创建并新建会话」依次调用 `worktreeManager/createWorktree`（`branch` 传基线分支的 ref，
+  `newBranch` 传新分支名）和 `createWorktreeSession`，然后刷新导航、选中新 worktree 并打开会话。
+- 分支名在手机端先做保守校验（空格、`..`、`//`、`~^:?*[\`、`.lock` 结尾等），同名本地分支直接拒绝；
+  插件仍会做最终校验（`WORKTREE_BRANCH_CONFLICT` 等）。
+- 失败不会留下半成品 UI：对话框保持打开并显示可操作的原因；worktree 已创建但会话创建失败时，
+  worktree 与目标保留，可直接再点「＋ 新建会话」。
+
 ### 3.3 边界
 
-- 手机只调用只读方法 + `createWorktreeSession`；`removeWorktree`/`cleanWorktree`/`adoptWorktreeBranch`
-  等破坏性方法不进入 UI，也不携带 `mutationToken`。
+- 手机只调用只读方法 + `createWorktreeSession` + `createWorktree`；`removeWorktree`/`cleanWorktree`/
+  `adoptWorktreeBranch` 等破坏性方法不进入 UI，也不携带 `mutationToken`。
 - 归档仍然只归档会话，不触碰 worktree 生命周期；worktree 的空组/清理留在桌面。
 - 插件是 0.1.x、sidecar schema 7：方法/字段变化时按"未知字段忽略、缺少能力即隐藏"处理；UI 不依赖
   `mainInstructions`、`activity`、`mutationToken` 等可选字段。
@@ -92,16 +108,18 @@ checkout，也无法在 worktree 中新建会话；本适配补齐这两点。
 | Core 契约 | `app/src/DshRemote.Core/WorktreeContracts.cs`（`IWorktreeClient`、DTO） |
 | Core 调用/解析 | `DshClient.Worktree.cs`、`Protocol/WorktreeParsing.cs`、`Protocol/DshArgs.cs` |
 | App 模型 | `WorkspaceGroupViewModel`（worktree/目标/标签）、`SessionListViewModel`、`SessionViewModel`、`SessionTargetViewModel` |
-| App 编排 | `MainViewModel.RefreshWorktreesAsync` / `CreateSessionInGroupAsync` / `CreateWorktreeSessionAsync` |
-| UI | `SessionsView.axaml`（工作树徽标 + 目标选择）、`ChatView.axaml`（会话头徽标） |
-| 演示数据 | `DemoDshClient`（`ws-demo-arc` 一个 worktree，供 `--demo` 截图/回归） |
+| App 编排 | `MainViewModel.RefreshWorktreesAsync` / `CreateSessionInGroupAsync` / `CreateWorktreeSessionAsync` / `CreateWorktreeAndSessionAsync` |
+| UI | `SessionsView.axaml`（工作树徽标、目标选择、新建对话框）、`ChatView.axaml`（会话头徽标） |
+| 演示数据 | `DemoDshClient`（`ws-demo-arc` 一个 worktree + 分支目录，供 `--demo` 截图/回归） |
 
 ## 5. 验证
 
-- `DshRemote.Core.Tests`：198/198（新增 `WorktreeClientTests` 7 条：`input` 包裹、两层信封、
-  `gitState.ok=false`、领域错误码保留、404 → `endpoint-unavailable`、创建参数/部分成功、输入校验）。
-- `DshRemote.App.Tests`：169/169（新增 `WorktreeFlowTests` 6 条：标签/目标、无插件 fallback、
-  创建调用、传输失败复用 requestId、Forge 提示、部分成功提示）。
+- `DshRemote.Core.Tests`：202/202（`WorktreeClientTests` 11 条：`input` 包裹、两层信封、
+  `gitState.ok=false`、领域错误码保留、404 → `endpoint-unavailable`、创建参数/部分成功、输入校验、
+  分支列表/远端 fetch、`createWorktree` 参数与记录解析）。
+- `DshRemote.App.Tests`：172/172（`WorktreeFlowTests` 9 条：标签/目标、无插件 fallback、
+  创建调用、传输失败复用 requestId、Forge 提示、部分成功提示、新建对话框默认值/创建链路/
+  分支冲突/非法分支名）。
 - Desktop（含 XAML 编译）0 warning 0 error；`--demo` 实拍见 `docs/design/worktree/`。
 - **发布**：`dist/apk/dshremote-1.10.0-53-arm64-release.apk`（36,665,952 B / 34.97 MiB，versionCode 53，
   sha256 `b2964b67…3385`，证书 `CN=DSH Remote` / `b6a3ed41…`）；直链
@@ -110,11 +128,11 @@ checkout，也无法在 worktree 中新建会话；本适配补齐这两点。
 
 **尚未验证**：真实桌面插件的 live 调用（本机 relay 未在本次会话监听 8443）。发布前应按
 `docs/relay-config.md` 起 relay，用手机或 `curl` 直接调用一次
-`worktreeManager/readWorkspaceNavigation` 与 `createWorktreeSession`，确认 owner 放行与输入包裹在真实
-网关下成立。
+`worktreeManager/readWorkspaceNavigation`、`createWorktree` 与 `createWorktreeSession`，确认 owner 放行与
+输入包裹在真实网关下成立。
 
 ## 6. 后续
 
 1. 后续版本沿用同一发布流程（`D:\keys\build-release-dshremote.ps1 -DisplayVersion … -VersionCode … -Publish`），并在 README 补记录。
-2. 真机验收：workspace 切换、worktree 徽标、目标选择、Forge 未启用提示、部分成功提示。
+2. 真机验收：workspace 切换、worktree 徽标、目标选择、新建对话框、Forge 未启用提示、部分成功提示。
 3. 若插件后续提供稳定的"会话创建目标"查询/创建 API，可去掉对 `readWorkspaceNavigation` 具体字段的依赖。

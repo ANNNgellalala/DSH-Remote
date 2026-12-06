@@ -455,6 +455,33 @@ internal static class DshArgs
         });
 
     /// <summary>
+    /// <c>worktreeManager/listBranches</c> / <c>fetchRemoteBranches</c> → <c>{"input":{workspaceId}}</c>.
+    /// </summary>
+    public static JsonElement WorktreeBranches(string workspaceId) =>
+        Serialize(new Dictionary<string, object?>
+        {
+            ["input"] = new Dictionary<string, object?>
+            {
+                ["workspaceId"] = RequireArgument(workspaceId, nameof(workspaceId))
+            }
+        });
+
+    /// <summary>
+    /// <c>worktreeManager/createWorktree</c> → <c>{"input":{workspaceId,branch,newBranch}}</c>.
+    /// <c>branch</c> is the base branch; the checkout is created on the new local branch.
+    /// </summary>
+    public static JsonElement CreateWorktree(string workspaceId, string baseBranch, string newBranch) =>
+        Serialize(new Dictionary<string, object?>
+        {
+            ["input"] = new Dictionary<string, object?>
+            {
+                ["workspaceId"] = RequireArgument(workspaceId, nameof(workspaceId)),
+                ["branch"] = RequireArgument(baseBranch, nameof(baseBranch)),
+                ["newBranch"] = RequireArgument(newBranch, nameof(newBranch))
+            }
+        });
+
+    /// <summary>
     /// <c>worktreeManager/createWorktreeSession</c> → <c>{"input":{workspaceId,worktreeId,requestId}}</c>.
     /// The plugin keeps <c>requestId</c> stable for one user action, so retries reuse it.
     /// </summary>

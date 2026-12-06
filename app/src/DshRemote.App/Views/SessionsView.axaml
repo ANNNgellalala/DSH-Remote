@@ -91,13 +91,19 @@
         </StackPanel>
       </Grid>
 
-      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+      <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
         <TextBlock Text="{Binding SelectedWorkspacePath}"
                    Classes="arc-caption"
                    IsVisible="{Binding HasSelectedWorkspacePath}"
                    TextTrimming="CharacterEllipsis"
                    VerticalAlignment="Center" />
         <acc:ArcButton Grid.Column="1"
+                       Content="＋ 工作树"
+                       Variant="Ghost"
+                       Size="Sm"
+                       Command="{Binding OpenCreateWorktreeCommand}"
+                       IsVisible="{Binding CanCreateWorktree}" />
+        <acc:ArcButton Grid.Column="2"
                        Content="＋ 新建会话"
                        Variant="Secondary"
                        Size="Sm"
@@ -456,5 +462,84 @@
                      HorizontalAlignment="Center"
                      Command="{Binding ToggleUnreadOnlyCommand}" />
     </StackPanel>
+
+    <!-- New Worktree: an in-page layer (not a Popup) so Android never wedges a detached window. -->
+    <Grid Grid.RowSpan="3"
+          Panel.ZIndex="20"
+          IsVisible="{Binding IsCreateWorktreeOpen}"
+          Background="#B3000000">
+      <Border Classes="row-card"
+              Margin="20"
+              MaxWidth="520"
+              HorizontalAlignment="Stretch"
+              VerticalAlignment="Center">
+        <StackPanel Spacing="10">
+          <TextBlock Text="新建工作树" Classes="arc-heading" />
+          <TextBlock Text="从基线分支创建一个新的 Git worktree，并在其中新建会话。"
+                     Classes="arc-caption"
+                     TextWrapping="Wrap" />
+
+          <TextBlock Text="基线分支" Classes="arc-caption" />
+          <ComboBox ItemsSource="{Binding CreateWorktreeBranches}"
+                    SelectedItem="{Binding SelectedCreateWorktreeBranch, Mode=TwoWay}"
+                    HorizontalAlignment="Stretch"
+                    IsEnabled="{Binding !IsCreatingWorktree}">
+            <ComboBox.ItemTemplate>
+              <DataTemplate>
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                  <TextBlock Text="{Binding DisplayName}"
+                             Classes="arc-body"
+                             TextTrimming="CharacterEllipsis"
+                             MaxLines="1" />
+                  <TextBlock Grid.Column="1"
+                             Text="{Binding StateLabel}"
+                             Classes="arc-caption"
+                             VerticalAlignment="Center" />
+                </Grid>
+              </DataTemplate>
+            </ComboBox.ItemTemplate>
+          </ComboBox>
+
+          <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+            <acc:ArcButton Content="获取远端分支"
+                           Variant="Ghost"
+                           Size="Sm"
+                           Command="{Binding FetchWorktreeBranchesCommand}"
+                           IsEnabled="{Binding !IsLoadingWorktreeBranches}" />
+            <acc:ArcSpinner Size="13"
+                            StrokeWidth="2"
+                            Stroke="{DynamicResource ArcAccent}"
+                            IsVisible="{Binding IsLoadingWorktreeBranches}" />
+            <TextBlock Text="读取分支中…"
+                       Classes="arc-caption"
+                       IsVisible="{Binding IsLoadingWorktreeBranches}"
+                       VerticalAlignment="Center" />
+          </StackPanel>
+
+          <TextBlock Text="新分支名" Classes="arc-caption" />
+          <TextBox Text="{Binding NewWorktreeBranchName, Mode=TwoWay}"
+                   PlaceholderText="dsh/abcdefgh"
+                   MinHeight="36"
+                   IsEnabled="{Binding !IsCreatingWorktree}" />
+
+          <Border Classes="error-banner" IsVisible="{Binding HasCreateWorktreeError}">
+            <TextBlock Text="{Binding CreateWorktreeError}" Classes="arc-caption" TextWrapping="Wrap" />
+          </Border>
+
+          <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+            <acc:ArcButton Content="取消"
+                           Variant="Ghost"
+                           Size="Sm"
+                           Command="{Binding CloseCreateWorktreeCommand}"
+                           IsEnabled="{Binding !IsCreatingWorktree}" />
+            <acc:ArcButton Content="创建并新建会话"
+                           Variant="Primary"
+                           Size="Sm"
+                           Command="{Binding CreateWorktreeCommand}"
+                           IsEnabled="{Binding CanSubmitWorktree}" />
+          </StackPanel>
+        </StackPanel>
+      </Border>
+    </Grid>
   </Grid>
 </UserControl>

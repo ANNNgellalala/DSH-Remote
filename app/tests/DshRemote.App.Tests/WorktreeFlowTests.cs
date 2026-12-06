@@ -158,6 +158,72 @@ public sealed class WorktreeFlowTests : IDisposable
         Assert.Contains("可再点一次", vm.ErrorMessage);
     }
 
+    [Fact]
+    public async Task CreateWorktreeDialog_UsesTheCurrentBranchAndCreatesTheFirstSession()
+    {
+        var fake = new FakeWorktreeClient();
+        await using var vm = await LoadAsync(fake);
+        var group = vm.WorkspaceChoices.Single(item => item.WorkspaceId == WorkspaceId);
+        await RefreshWorktreesAsync(vm, group);
+
+        await InvokeAsync(vm, "OpenCreateWorktreeAsync");
+
+        Assert.True(vm.IsCreateWorktreeOpen);
+        Assert.Equal(3, vm.CreateWorktreeBranches.Count);
+        Assert.Equal("main", vm.SelectedCreateWorktreeBranch?.DisplayName);
+        Assert.StartsWith("dsh/", vm.NewWorktreeBranchName);
+
+        var newBranch = vm.NewWorktreeBranchName;
+        await InvokeAsync(vm, "CreateWorktreeAndSessionAsync");
+
+        var created = Assert.Single(fake.CreateWorktreeCalls);
+        Assert.Equal(WorkspaceId, created.WorkspaceId);
+        Assert.Equal("refs/heads/main", created.BaseBranch);
+        Assert.Equal(newBranch, created.NewBranch);
+
+        Assert.Equal("wt_new", Assert.Single(fake.CreateCalls).WorktreeId);
+        Assert.False(vm.IsCreateWorktreeOpen);
+        Assert.Contains("已在工作树中创建会话", vm.ToastText);
+        Assert.Empty(vm.ErrorMessage);
+    }
+
+    [Fact]
+    public async Task CreateWorktreeDialog_BranchConflictStaysOpenWithGuidance()
+    {
+        var fake = new FakeWorktreeClient
+        {
+            CreateWorktreeError = new DshRemoteException("WORKTREE_BRANCH_CONFLICT", "exists")
+        };
+        await using var vm = await LoadAsync(fake);
+        var group = vm.WorkspaceChoices.Single(item => item.WorkspaceId == WorkspaceId);
+        await RefreshWorktreesAsync(vm, group);
+        await InvokeAsync(vm, "OpenCreateWorktreeAsync");
+
+        await InvokeAsync(vm, "CreateWorktreeAndSessionAsync");
+
+        Assert.True(vm.IsCreateWorktreeOpen);
+        Assert.Contains("分支已存在", vm.CreateWorktreeError);
+        Assert.Empty(fake.CreateCalls);
+    }
+
+    [Fact]
+    public async Task CreateWorktreeDialog_RejectsInvalidNamesLocally()
+    {
+        var fake = new FakeWorktreeClient();
+        await using var vm = await LoadAsync(fake);
+        var group = vm.WorkspaceChoices.Single(item => item.WorkspaceId == WorkspaceId);
+        await RefreshWorktreesAsync(vm, group);
+        await InvokeAsync(vm, "OpenCreateWorktreeAsync");
+
+        vm.NewWorktreeBranchName = "bad branch~name";
+        await InvokeAsync(vm, "CreateWorktreeAndSessionAsync");
+
+        Assert.True(vm.IsCreateWorktreeOpen);
+        Assert.Contains("分支名不合法", vm.CreateWorktreeError);
+        Assert.Empty(fake.CreateWorktreeCalls);
+        Assert.False(vm.CanSubmitWorktree);
+    }
+
     // ---- helpers ---------------------------------------------------------------------------------
 
     private static async Task<MainViewModel> LoadAsync(IDshClient client)
@@ -267,11 +333,49 @@ public sealed class WorktreeFlowTests : IDisposable
     {
         public List<(string WorkspaceId, string WorktreeId, string RequestId)> CreateCalls { get; } = new();
 
+        public List<(string WorkspaceId, string BaseBranch, string NewBranch)> CreateWorktreeCalls { get; } = new();
+
         public int TransportFailuresRemaining { get; set; }
 
         public Exception? CreateError { get; set; }
 
+        public Exception? CreateWorktreeError { get; set; }
+
         public DshWorktreeSessionCreation CreateResult { get; set; } = new("session-new", Bound: true);
+
+        public Task<IReadOnlyList<DshBranch>> ListWorktreeBranchesAsync(
+            string workspaceId,
+            bool fetchRemote = false,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<DshBranch>>(new[]
+            {
+                new DshBranch("main", "refs/heads/main", "local", null, IsCurrent: true, CheckedOut: true),
+                new DshBranch("feature/x", "refs/heads/feature/x", "local", null, false, false),
+                new DshBranch("main", "refs/remotes/origin/main", "remote", "origin", false, false)
+            });
+
+        public Task<DshWorktree> CreateWorktreeAsync(
+            string workspaceId,
+            string baseBranch,
+            string newBranch,
+            CancellationToken cancellationToken = default)
+        {
+            if (CreateWorktreeError is not null)
+            {
+                throw CreateWorktreeError;
+            }
+
+            CreateWorktreeCalls.Add((workspaceId, baseBranch, newBranch));
+            return Task.FromResult(new DshWorktree(
+                "wt_new",
+                workspaceId,
+                @"D:\repo\.agents\worktrees\clutch\wt_new",
+                newBranch,
+                "active",
+                "plugin",
+                baseBranch,
+                "ready"));
+        }
 
         public Task<DshWorkspaceWorktrees> GetWorkspaceWorktreesAsync(
             string workspaceId,
