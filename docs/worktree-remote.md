@@ -121,10 +121,10 @@ checkout，也无法在 worktree 中新建会话；本适配补齐这两点。
   创建调用、传输失败复用 requestId、Forge 提示、部分成功提示、新建对话框默认值/创建链路/
   分支冲突/非法分支名）。
 - Desktop（含 XAML 编译）0 warning 0 error；`--demo` 实拍见 `docs/design/worktree/`。
-- **发布**：`dist/apk/dshremote-1.10.0-53-arm64-release.apk`（36,665,952 B / 34.97 MiB，versionCode 53，
-  sha256 `b2964b67…3385`，证书 `CN=DSH Remote` / `b6a3ed41…`）；直链
-  <https://remotedsh.duckdns.org:9443/__gateway/resources/dsh-remote/dshremote-1.10.0-53-arm64-release.apk>；
-  上传 HTTP 201，网关回读 sha256 一致。
+- **发布**：`dist/apk/dshremote-1.11.0-54-arm64-release.apk`（36,674,144 B / 34.98 MiB，versionCode 54，
+  sha256 `da949566…11ea`，证书 `CN=DSH Remote` / `b6a3ed41…`）；直链
+  <https://remotedsh.duckdns.org:9443/__gateway/resources/dsh-remote/dshremote-1.11.0-54-arm64-release.apk>；
+  上传 HTTP 201，网关回读 sha256 一致。上一版 1.10.0-53（仅有已有工作树的目标选择）仍保留在网关。
 
 **尚未验证**：真实桌面插件的 live 调用（本机 relay 未在本次会话监听 8443）。发布前应按
 `docs/relay-config.md` 起 relay，用手机或 `curl` 直接调用一次

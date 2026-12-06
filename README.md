@@ -1031,7 +1031,7 @@ SHA-256 `b6a3ed41…06880e4946`）。口令/指纹/备份要求/迁移步骤见 
 - 设计/契约/边界：[docs/worktree-remote.md](docs/worktree-remote.md)；协议示例：
   [docs/protocol-v1.md §6.2.1](docs/protocol-v1.md)。
 
-## 2026-12-07 工作树创建：手机端新建 worktree（未发布）
+## 2026-12-07 工作树创建：手机端新建 worktree（v1.11.0）
 
 1.10.0 只能把会话建到「已有」工作树里；本版补上创建工作树本身。
 
@@ -1047,7 +1047,12 @@ SHA-256 `b6a3ed41…06880e4946`）。口令/指纹/备份要求/迁移步骤见 
 - **验证**：Core **202/202**、App **172/172**（新增分支列表/远端 fetch/createWorktree/对话框 7 条）；
   Desktop 含 XAML 编译 0 warning 0 error；`--demo` 实拍
   [新建对话框](docs/design/worktree/create-dialog.png)。
-- **未发布**：APK 未构建；建议版本 **1.11.0 (54)**，发布后补下载直链与 sha256。
+- **发布**：`dist/apk/dshremote-1.11.0-54-arm64-release.apk`（36,674,144 B / 34.98 MiB，versionName 1.11.0 /
+  versionCode 54，sha256 `da9495663444eba960246e9e2b013b172737ff3a1d586c36a292fff8cc8a11ea`，证书
+  `CN=DSH Remote` / `b6a3ed41…`，`apksigner verify` 通过）；直链
+  <https://remotedsh.duckdns.org:9443/__gateway/resources/dsh-remote/dshremote-1.11.0-54-arm64-release.apk>，
+  下载页 <https://remotedsh.duckdns.org:9443/__gateway/download>。上传 HTTP 201，网关回读 sha256 与本地一致；
+  `dsh-remote` 现保留 1.11.0-54 / 1.10.0-53 / 1.9.3-52（1.9.2-51 已按 keepVersions 清理）。
 - 设计/契约：[docs/worktree-remote.md](docs/worktree-remote.md) §3.2.1；协议：
   [docs/protocol-v1.md §6.2.1](docs/protocol-v1.md)。
 
