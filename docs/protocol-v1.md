@@ -733,6 +733,12 @@ PUT  /__relay/auto-approve        # POST 等价
 
 // worktreeManager/createWorktreeSession（requestId 为同一次用户操作的幂等键）
 {"args":{"input":{"workspaceId":"ws-uuid","worktreeId":"wt_…","requestId":"<uuid>"}}}
+
+// worktreeManager/listBranches / fetchRemoteBranches
+{"args":{"input":{"workspaceId":"ws-uuid"}}}
+
+// worktreeManager/createWorktree（branch 是基线分支的 ref/名称，newBranch 是新本地分支）
+{"args":{"input":{"workspaceId":"ws-uuid","branch":"refs/heads/main","newBranch":"dsh/1a2b3c4d"}}}
 ```
 
 响应是两层 `{ok,value}`（`RemoteResult<WorktreeRemoteResult<T>>`）：
@@ -752,6 +758,12 @@ PUT  /__relay/auto-approve        # POST 等价
   `gateway/endpoint-unavailable`（HTTP 404）表示宿主没有该命名空间，应隐藏工作树 UI，而不是当作断线。
 - `createWorktreeSession` 返回 `{sessionId, bound, retryCreation?, error?, causeCode?}`；会话可能已创建但
   `bound:false`（目录进入/绑定失败），调用方要打开会话并提示，而不是当作完全失败。
+- `listBranches` 返回 `[{name,ref?,kind?:'local'|'remote',remote?,isCurrent,checkedOut}]`；
+  `fetchRemoteBranches` 同形但会先在桌面端 fetch（耗时/联网）。远端基线必须同时给出 `newBranch`
+  （插件返回 `GIT_OPERATION_FAILED`），基线 `branch` 优先传 `ref` 以消除同名 local/remote 歧义。
+- `createWorktree` 只创建 checkout，不创建会话；成功后需再调用 `createWorktreeSession`。常见拒绝：
+  `WORKTREE_BRANCH_CONFLICT`（新分支已存在/已被检出）、`WORKTREE_REQUIRES_INITIAL_COMMIT`、
+  `WORKTREE_MUTATION_BUSY`、`GIT_OPERATION_FAILED`。
 - 不要用 `session/create {cwd}` 代替：worktree 会话需要插件的 Forge 目录覆盖与
   `bindSession` 事务，裸 cwd 创建不会产生绑定（且会丢失 Workspace 归属语义）。
 

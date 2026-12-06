@@ -48,7 +48,16 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private readonly Dictionary<string, long> _worktreeCacheAt = new(StringComparer.Ordinal);
     private readonly Dictionary<string, int> _worktreeGeneration = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _worktreeRequestIds = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _worktreeCreationBlocked = new(StringComparer.Ordinal);
     private WorktreeSupport _worktreeSupport = WorktreeSupport.Unknown;
+
+    // "New Worktree" in-page dialog state.
+    private bool _isCreateWorktreeOpen;
+    private bool _isLoadingWorktreeBranches;
+    private bool _isCreatingWorktree;
+    private string _newWorktreeBranchName = string.Empty;
+    private string _createWorktreeError = string.Empty;
+    private DshBranch? _selectedCreateWorktreeBranch;
 
     /// <summary>How long a worktree navigation read stays fresh; the list poll runs every 30 s.</summary>
     private static readonly TimeSpan WorktreeCacheTtl = TimeSpan.FromSeconds(20);
@@ -165,6 +174,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             parameter is SessionListViewModel item ? UnarchiveSessionAsync(item) : Task.CompletedTask);
         CreateSessionCommand = new AsyncRelayCommand(parameter =>
             parameter is WorkspaceGroupViewModel group ? CreateSessionInGroupAsync(group) : Task.CompletedTask);
+        OpenCreateWorktreeCommand = new AsyncRelayCommand(OpenCreateWorktreeAsync);
+        CloseCreateWorktreeCommand = new RelayCommand(CloseCreateWorktree);
+        FetchWorktreeBranchesCommand = new AsyncRelayCommand(() => LoadWorktreeBranchesAsync(fetchRemote: true));
+        CreateWorktreeCommand = new AsyncRelayCommand(CreateWorktreeAndSessionAsync);
         ToastCommand = new RelayCommand(() => ToastText = string.Empty);
         ToggleUnreadOnlyCommand = new RelayCommand(ToggleUnreadOnly);
 
@@ -638,7 +651,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             }
 
             RefreshSelectedWorkspace();
-            Raise(nameof(SessionTargets), nameof(SelectedSessionTarget), nameof(HasWorktreeTargets));
+            Raise(nameof(SessionTargets), nameof(SelectedSessionTarget), nameof(HasWorktreeTargets), nameof(CanCreateWorktree));
             UpdateCurrentSessionLocation();
             if (value is not null && _client?.State == DshConnectionState.Connected)
             {
@@ -706,6 +719,106 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public ICommand UnarchiveSessionCommand { get; }
 
     public ICommand CreateSessionCommand { get; }
+
+    // ---- New Worktree dialog -------------------------------------------------------------------------
+
+    public ICommand OpenCreateWorktreeCommand { get; }
+
+    public ICommand CloseCreateWorktreeCommand { get; }
+
+    public ICommand FetchWorktreeBranchesCommand { get; }
+
+    public ICommand CreateWorktreeCommand { get; }
+
+    /// <summary>Base branches offered by the dialog (local + already-fetched remote branches).</summary>
+    public ObservableCollection<DshBranch> CreateWorktreeBranches { get; } = new();
+
+    /// <summary>True when the desktop plugin can create a Worktree for the selected Workspace.</summary>
+    public bool CanCreateWorktree =>
+        SelectedWorkspaceGroup is { CanCreateSession: true, WorkspaceId: { } workspaceId } &&
+        _worktreeSupport == WorktreeSupport.Available &&
+        !_worktreeCreationBlocked.Contains(workspaceId) &&
+        _client is IWorktreeClient;
+
+    public bool IsCreateWorktreeOpen
+    {
+        get => _isCreateWorktreeOpen;
+        private set
+        {
+            if (SetProperty(ref _isCreateWorktreeOpen, value))
+            {
+                Raise(nameof(CanCreateWorktree));
+            }
+        }
+    }
+
+    public DshBranch? SelectedCreateWorktreeBranch
+    {
+        get => _selectedCreateWorktreeBranch;
+        set
+        {
+            if (SetProperty(ref _selectedCreateWorktreeBranch, value))
+            {
+                Raise(nameof(CanSubmitWorktree));
+            }
+        }
+    }
+
+    public string NewWorktreeBranchName
+    {
+        get => _newWorktreeBranchName;
+        set
+        {
+            if (SetProperty(ref _newWorktreeBranchName, value))
+            {
+                Raise(nameof(CanSubmitWorktree));
+            }
+        }
+    }
+
+    public bool IsLoadingWorktreeBranches
+    {
+        get => _isLoadingWorktreeBranches;
+        private set
+        {
+            if (SetProperty(ref _isLoadingWorktreeBranches, value))
+            {
+                Raise(nameof(CanSubmitWorktree));
+            }
+        }
+    }
+
+    public bool IsCreatingWorktree
+    {
+        get => _isCreatingWorktree;
+        private set
+        {
+            if (SetProperty(ref _isCreatingWorktree, value))
+            {
+                Raise(nameof(CanSubmitWorktree));
+            }
+        }
+    }
+
+    public string CreateWorktreeError
+    {
+        get => _createWorktreeError;
+        private set
+        {
+            if (SetProperty(ref _createWorktreeError, value))
+            {
+                Raise(nameof(HasCreateWorktreeError));
+            }
+        }
+    }
+
+    public bool HasCreateWorktreeError => !string.IsNullOrWhiteSpace(CreateWorktreeError);
+
+    public bool CanSubmitWorktree =>
+        !IsCreatingWorktree &&
+        !IsLoadingWorktreeBranches &&
+        SelectedCreateWorktreeBranch is not null &&
+        IsValidNewBranchName(NewWorktreeBranchName);
 
     public ICommand ToastCommand { get; }
 
@@ -1636,7 +1749,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 nameof(HasSelectedWorkspacePath),
                 nameof(SessionTargets),
                 nameof(SelectedSessionTarget),
-                nameof(HasWorktreeTargets));
+                nameof(HasWorktreeTargets),
+                nameof(CanCreateWorktree));
     }
 
     /// <summary>
@@ -1963,6 +2077,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             nameof(SessionTargets),
             nameof(SelectedSessionTarget),
             nameof(HasWorktreeTargets),
+            nameof(CanCreateWorktree),
             nameof(HasSelectedWorkspaceArchived),
             nameof(ArchivedHeaderText),
             nameof(SessionsSummary),
@@ -2030,6 +2145,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         {
             group.ApplyWorktrees(cached);
             UpdateCurrentSessionLocation();
+            Raise(nameof(CanCreateWorktree));
             return;
         }
 
@@ -2044,13 +2160,15 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             }
 
             _worktreeSupport = WorktreeSupport.Available;
+            _worktreeCreationBlocked.Remove(workspaceId);
             _worktreeCache[workspaceId] = navigation;
             _worktreeCacheAt[workspaceId] = Environment.TickCount64;
             group.ApplyWorktrees(navigation);
             UpdateCurrentSessionLocation();
+            Raise(nameof(CanCreateWorktree));
             if (ReferenceEquals(group, SelectedWorkspaceGroup))
             {
-                Raise(nameof(SessionTargets), nameof(SelectedSessionTarget), nameof(HasWorktreeTargets));
+                Raise(nameof(SessionTargets), nameof(SelectedSessionTarget), nameof(HasWorktreeTargets), nameof(CanCreateWorktree));
             }
         }
         catch (OperationCanceledException)
@@ -2064,15 +2182,18 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             _worktreeCache[workspaceId] = null;
             _worktreeCacheAt[workspaceId] = Environment.TickCount64;
             group.ApplyWorktrees(null);
+            Raise(nameof(CanCreateWorktree));
         }
         catch (DshRemoteException ex) when (IsWorktreeDomainCode(ex.Code))
         {
             // Plugin is there but this Workspace cannot have worktrees (not a Git repo, missing root, ...).
             var empty = DshWorkspaceWorktrees.Empty(workspaceId);
             _worktreeSupport = WorktreeSupport.Available;
+            _worktreeCreationBlocked.Add(workspaceId);
             _worktreeCache[workspaceId] = empty;
             _worktreeCacheAt[workspaceId] = Environment.TickCount64;
             group.ApplyWorktrees(empty);
+            Raise(nameof(CanCreateWorktree));
             System.Diagnostics.Debug.WriteLine($"[Worktrees] {workspaceId}: {ex.Code} {ex.Message}");
         }
         catch (Exception ex)
@@ -2145,7 +2266,215 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _worktreeCacheAt.Clear();
         _worktreeGeneration.Clear();
         _worktreeRequestIds.Clear();
+        _worktreeCreationBlocked.Clear();
         _worktreeSupport = WorktreeSupport.Unknown;
+        IsCreateWorktreeOpen = false;
+        CreateWorktreeBranches.Clear();
+        SelectedCreateWorktreeBranch = null;
+        CreateWorktreeError = string.Empty;
+    }
+
+    // ---- New Worktree dialog -------------------------------------------------------------------------
+
+    private async Task OpenCreateWorktreeAsync()
+    {
+        if (_client is not IWorktreeClient || SelectedWorkspaceGroup is not { WorkspaceId: { } } group ||
+            group.IsUngrouped || !CanCreateWorktree)
+        {
+            return;
+        }
+
+        CreateWorktreeError = string.Empty;
+        NewWorktreeBranchName = "dsh/" + Guid.NewGuid().ToString("N")[..8];
+        IsCreateWorktreeOpen = true;
+        await LoadWorktreeBranchesAsync(fetchRemote: false).ConfigureAwait(true);
+    }
+
+    private void CloseCreateWorktree()
+    {
+        IsCreateWorktreeOpen = false;
+        CreateWorktreeError = string.Empty;
+    }
+
+    /// <summary>Reads base branches for the dialog; <paramref name="fetchRemote"/> contacts the desktop's remotes.</summary>
+    private async Task LoadWorktreeBranchesAsync(bool fetchRemote)
+    {
+        if (_client is not IWorktreeClient client ||
+            SelectedWorkspaceGroup is not { WorkspaceId: { } workspaceId })
+        {
+            return;
+        }
+
+        IsLoadingWorktreeBranches = true;
+        CreateWorktreeError = string.Empty;
+        var timeout = fetchRemote ? TimeSpan.FromSeconds(30) : TimeSpan.FromSeconds(10);
+        using var cts = new CancellationTokenSource(timeout);
+        try
+        {
+            var previous = SelectedCreateWorktreeBranch;
+            var rows = await client.ListWorktreeBranchesAsync(workspaceId, fetchRemote, cts.Token)
+                .ConfigureAwait(true);
+            CreateWorktreeBranches.Clear();
+            foreach (var branch in rows
+                         .OrderBy(branch => branch.IsRemote)
+                         .ThenByDescending(branch => branch.IsCurrent)
+                         .ThenBy(branch => branch.DisplayName, StringComparer.OrdinalIgnoreCase))
+            {
+                CreateWorktreeBranches.Add(branch);
+            }
+
+            SelectedCreateWorktreeBranch =
+                CreateWorktreeBranches.FirstOrDefault(branch => SameBranch(branch, previous))
+                ?? CreateWorktreeBranches.FirstOrDefault(branch => branch.IsCurrent)
+                ?? CreateWorktreeBranches.FirstOrDefault(branch => !branch.IsRemote)
+                ?? CreateWorktreeBranches.FirstOrDefault();
+        }
+        catch (OperationCanceledException)
+        {
+            CreateWorktreeError = fetchRemote ? "获取远端分支超时，请稍后重试。" : "读取分支超时，请稍后重试。";
+        }
+        catch (DshRemoteException ex)
+        {
+            CreateWorktreeError = DescribeWorktreeFailure(ex.Code, ex.Message);
+        }
+        catch (Exception ex)
+        {
+            CreateWorktreeError = "读取分支失败: " + ex.Message;
+        }
+        finally
+        {
+            IsLoadingWorktreeBranches = false;
+        }
+    }
+
+    private async Task CreateWorktreeAndSessionAsync()
+    {
+        if (_client is not IWorktreeClient client ||
+            SelectedWorkspaceGroup is not { WorkspaceId: { } workspaceId } group ||
+            SelectedCreateWorktreeBranch is not { } baseBranch)
+        {
+            return;
+        }
+
+        var newBranch = NewWorktreeBranchName.Trim();
+        if (!IsValidNewBranchName(newBranch))
+        {
+            CreateWorktreeError = "分支名不合法：不能包含空格或 ~ ^ : ? * [ \\ ，也不能以 / 或 . 结尾。";
+            return;
+        }
+
+        if (CreateWorktreeBranches.Any(branch =>
+                !branch.IsRemote && string.Equals(branch.Name, newBranch, StringComparison.Ordinal)))
+        {
+            CreateWorktreeError = "同名本地分支已存在，请换一个名称。";
+            return;
+        }
+
+        IsCreatingWorktree = true;
+        CreateWorktreeError = string.Empty;
+        DshWorktree created;
+        try
+        {
+            created = await client.CreateWorktreeAsync(
+                    workspaceId,
+                    string.IsNullOrWhiteSpace(baseBranch.Ref) ? baseBranch.Name : baseBranch.Ref!,
+                    newBranch)
+                .ConfigureAwait(true);
+        }
+        catch (DshRemoteException ex)
+        {
+            CreateWorktreeError = DescribeWorktreeFailure(ex.Code, ex.Message);
+            return;
+        }
+        catch (Exception ex)
+        {
+            CreateWorktreeError = "创建工作树失败: " + ex.Message;
+            return;
+        }
+        finally
+        {
+            IsCreatingWorktree = false;
+        }
+
+        IsCreateWorktreeOpen = false;
+        _worktreeCreationBlocked.Remove(workspaceId);
+        await RefreshWorktreesAsync(group, force: true).ConfigureAwait(true);
+        if (group.SessionTargets.FirstOrDefault(target =>
+                string.Equals(target.WorktreeId, created.WorktreeId, StringComparison.Ordinal)) is { } createdTarget)
+        {
+            group.SelectedTarget = createdTarget;
+        }
+
+        Raise(nameof(SessionTargets), nameof(SelectedSessionTarget), nameof(HasWorktreeTargets), nameof(CanCreateWorktree));
+        ShowToast($"已创建工作树 {created.DisplayBranch}");
+        await CreateWorktreeSessionAndOpenAsync(group, created.WorktreeId).ConfigureAwait(true);
+    }
+
+    /// <summary>Creates the first Session of a Worktree and opens it (shared by both creation paths).</summary>
+    private async Task CreateWorktreeSessionAndOpenAsync(WorkspaceGroupViewModel group, string worktreeId)
+    {
+        var sessionId = await CreateWorktreeSessionAsync(group, worktreeId).ConfigureAwait(true);
+        if (sessionId.Length == 0)
+        {
+            return;
+        }
+
+        // Refresh before rebuilding the list: the new binding must be in the cache so the freshly built
+        // group already labels the row we are about to open.
+        await RefreshWorktreesAsync(group, force: true).ConfigureAwait(true);
+        await LoadSessionsAsync().ConfigureAwait(true);
+        var item = Sessions.FirstOrDefault(session =>
+            string.Equals(session.SessionId, sessionId, StringComparison.Ordinal));
+        if (item is not null)
+        {
+            await OpenSessionAsync(item).ConfigureAwait(true);
+        }
+    }
+
+    private static bool SameBranch(DshBranch branch, DshBranch? previous)
+    {
+        if (previous is null)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(branch.Ref) || !string.IsNullOrWhiteSpace(previous.Ref))
+        {
+            return string.Equals(branch.Ref, previous.Ref, StringComparison.Ordinal);
+        }
+
+        return branch.IsRemote == previous.IsRemote &&
+               string.Equals(branch.Name, previous.Name, StringComparison.Ordinal);
+    }
+
+    /// <summary>Conservative subset of git-check-ref-format used before the host sees a branch name.</summary>
+    private static bool IsValidNewBranchName(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+
+        var name = value.Trim();
+        if (name is "." or ".." ||
+            name.StartsWith('/') || name.StartsWith('-') || name.EndsWith('/') || name.EndsWith('.') ||
+            name.EndsWith(".lock", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("..", StringComparison.Ordinal) ||
+            name.Contains("//", StringComparison.Ordinal) ||
+            name.Contains("@{", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        foreach (var ch in name)
+        {
+            if (ch <= ' ' || ch is '~' or '^' or ':' or '?' or '*' or '[' or '\\' or '\u007f')
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
 
@@ -2182,29 +2511,14 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 return;
             }
 
-            string sessionId;
             if (target is { WorktreeId: { } worktreeId })
             {
-                sessionId = await CreateWorktreeSessionAsync(group, worktreeId).ConfigureAwait(true);
-                if (sessionId.Length == 0)
-                {
-                    return;
-                }
-            }
-            else
-            {
-                sessionId = await workspaceClient.CreateSessionAsync(group.WorkspaceId).ConfigureAwait(true);
-                ShowToast("已创建新会话");
+                await CreateWorktreeSessionAndOpenAsync(group, worktreeId).ConfigureAwait(true);
+                return;
             }
 
-            // The host just created the session; its binding/worktree data is new. Refresh the worktree
-            // facts *before* the list rebuild so the new group (and the row we are about to open) already
-            // carries the label and the blank-session reuse sees the binding next time.
-            if (target is { WorktreeId: not null })
-            {
-                await RefreshWorktreesAsync(group, force: true).ConfigureAwait(true);
-            }
-
+            var sessionId = await workspaceClient.CreateSessionAsync(group.WorkspaceId).ConfigureAwait(true);
+            ShowToast("已创建新会话");
             await LoadSessionsAsync().ConfigureAwait(true);
 
             var item = Sessions.FirstOrDefault(session =>
@@ -2329,9 +2643,14 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         "WORKTREE_STATE_CONFLICT" => "工作树状态已变化，请刷新后重试。",
         "WORKTREE_MUTATION_BUSY" => "工作树正在被其他操作修改，请稍后重试。",
         "WORKTREE_NOT_FOUND" => "工作树不存在或已被移除，请刷新列表。",
-        "WORKSPACE_NOT_GIT_REPOSITORY" => "该工作区不是 Git 仓库，无法创建到工作树。",
-        "GIT_NOT_INSTALLED" => "桌面端未安装 Git，无法创建到工作树。",
-        _ => string.IsNullOrWhiteSpace(serverMessage) ? "工作树会话创建失败。" : serverMessage!
+        "WORKTREE_BRANCH_CONFLICT" => "分支已存在或已被其他工作树检出，请换一个分支名或基线。",
+        "WORKTREE_REQUIRES_INITIAL_COMMIT" => "仓库还没有提交，无法创建工作树。请先在桌面端提交。",
+        "WORKTREE_RECOVERY_REQUIRED" => "工作树状态需要桌面端修复，请打开插件的错误与修复页。",
+        "WORKTREE_IMPORT_INVALID" => "该目录不是可导入的工作树。",
+        "WORKSPACE_NOT_GIT_REPOSITORY" => "该工作区不是 Git 仓库，无法创建工作树。",
+        "WORKSPACE_ROOT_MISSING" => "工作区目录不存在，无法创建工作树。",
+        "GIT_NOT_INSTALLED" => "桌面端未安装 Git，无法创建工作树。",
+        _ => string.IsNullOrWhiteSpace(serverMessage) ? "工作树操作失败。" : serverMessage!
     };
 
     private static string DescribeWorktreePartial(DshWorktreeSessionCreation result, string worktreeId)

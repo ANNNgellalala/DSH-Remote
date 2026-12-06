@@ -1187,6 +1187,94 @@ public sealed class DemoDshClient : IDshClient, ISessionFollowClient, IInteracti
         return new DshWorktreeSessionCreation(sessionId, true);
     }
 
+    public Task<IReadOnlyList<DshBranch>> ListWorktreeBranchesAsync(
+        string workspaceId,
+        bool fetchRemote = false,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        lock (_gate)
+        {
+            // Demo catalog: the main branch, every managed worktree branch, one free feature branch and a
+            // fetched remote branch, so the creation dialog can be exercised without a desktop plugin.
+            var rows = new List<DshBranch>
+            {
+                new("main", "refs/heads/main", "local", null, IsCurrent: true, CheckedOut: true)
+            };
+            if (_worktrees.TryGetValue(workspaceId, out var navigation))
+            {
+                foreach (var worktree in navigation.Worktrees.Where(item => item.IsActive))
+                {
+                    if (rows.Any(row => string.Equals(row.Name, worktree.DisplayBranch, StringComparison.Ordinal)))
+                    {
+                        continue;
+                    }
+
+                    rows.Add(new DshBranch(
+                        worktree.DisplayBranch,
+                        "refs/heads/" + worktree.DisplayBranch,
+                        "local",
+                        null,
+                        IsCurrent: false,
+                        CheckedOut: true));
+                }
+            }
+
+            if (!rows.Any(row => row.Name == "feature/demo"))
+            {
+                rows.Add(new DshBranch("feature/demo", "refs/heads/feature/demo", "local", null, false, false));
+            }
+
+            rows.Add(new DshBranch("main", "refs/remotes/origin/main", "remote", "origin", false, false));
+            return Task.FromResult<IReadOnlyList<DshBranch>>(rows);
+        }
+    }
+
+    public Task<DshWorktree> CreateWorktreeAsync(
+        string workspaceId,
+        string baseBranch,
+        string newBranch,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        if (string.IsNullOrWhiteSpace(newBranch))
+        {
+            throw new DshRemoteException("GIT_OPERATION_FAILED", "a new branch name is required");
+        }
+
+        lock (_gate)
+        {
+            if (!_worktrees.TryGetValue(workspaceId, out var navigation))
+            {
+                navigation = DshWorkspaceWorktrees.Empty(workspaceId);
+            }
+
+            if (navigation.Worktrees.Any(worktree =>
+                    string.Equals(worktree.Branch, newBranch, StringComparison.Ordinal) ||
+                    string.Equals(worktree.DisplayBranch, newBranch, StringComparison.Ordinal)))
+            {
+                throw new DshRemoteException("WORKTREE_BRANCH_CONFLICT", "new branch already exists");
+            }
+
+            var id = "wt_demo_" + Guid.NewGuid().ToString("N")[..8];
+            var root = navigation.WorkspacePath ?? @"D:\Code\VibeCoding\Arc.Avalonia";
+            var record = new DshWorktree(
+                id,
+                workspaceId,
+                root + @"\.agents\worktrees\clutch\" + id,
+                newBranch,
+                "active",
+                "plugin",
+                baseBranch,
+                "ready");
+            _worktrees[workspaceId] = navigation with
+            {
+                Worktrees = navigation.Worktrees.Concat(new[] { record }).ToList()
+            };
+            return Task.FromResult(record);
+        }
+    }
+
     public Task<DshImageData> GetImageAsync(
         string sessionId,
         DshImageRef image,

@@ -57,4 +57,53 @@ public sealed partial class DshClient
             cancellationToken).ConfigureAwait(false);
         return WorktreeParsing.ParseCreation(value);
     }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<DshBranch>> ListWorktreeBranchesAsync(
+        string workspaceId,
+        bool fetchRemote = false,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(workspaceId))
+        {
+            throw new ArgumentException("workspaceId is required", nameof(workspaceId));
+        }
+
+        // fetchRemoteBranches contacts the configured remotes on the desktop; listing is read-only.
+        var method = fetchRemote
+            ? "worktreeManager/fetchRemoteBranches"
+            : "worktreeManager/listBranches";
+        var value = await CallAsync(method, DshArgs.WorktreeBranches(workspaceId), cancellationToken)
+            .ConfigureAwait(false);
+        return WorktreeParsing.ParseBranches(value);
+    }
+
+    /// <inheritdoc />
+    public async Task<DshWorktree> CreateWorktreeAsync(
+        string workspaceId,
+        string baseBranch,
+        string newBranch,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(workspaceId))
+        {
+            throw new ArgumentException("workspaceId is required", nameof(workspaceId));
+        }
+
+        if (string.IsNullOrWhiteSpace(baseBranch))
+        {
+            throw new ArgumentException("baseBranch is required", nameof(baseBranch));
+        }
+
+        if (string.IsNullOrWhiteSpace(newBranch))
+        {
+            throw new ArgumentException("newBranch is required", nameof(newBranch));
+        }
+
+        var value = await CallAsync(
+            "worktreeManager/createWorktree",
+            DshArgs.CreateWorktree(workspaceId, baseBranch, newBranch),
+            cancellationToken).ConfigureAwait(false);
+        return WorktreeParsing.ParseCreatedWorktree(value);
+    }
 }

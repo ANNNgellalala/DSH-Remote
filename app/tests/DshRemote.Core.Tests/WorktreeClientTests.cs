@@ -189,4 +189,102 @@ public sealed class WorktreeClientTests
         await Assert.ThrowsAsync<ArgumentException>(() => client.CreateWorktreeSessionAsync("ws-1", "wt_1", " "));
         Assert.Empty(handler.Requests);
     }
+
+    [Fact]
+    public async Task ListWorktreeBranches_ParsesLocalAndRemoteRows()
+    {
+        const string branches = """
+        {"ok":true,"value":{"ok":true,"value":[
+          {"name":"main","ref":"refs/heads/main","kind":"local","isCurrent":true,"checkedOut":true},
+          {"name":"feature/x","kind":"local","isCurrent":false,"checkedOut":false},
+          {"name":"main","ref":"refs/remotes/origin/main","kind":"remote","remote":"origin",
+           "isCurrent":false,"checkedOut":false}
+        ]}}
+        """;
+        var handler = new RecordingHttpHandler
+        {
+            Responder = request => RecordingHttpHandler.JsonResponse(TestJson.SuccessFromRequest(request.Body, branches))
+        };
+
+        await using var client = await ConnectedAsync(handler);
+        var rows = await client.ListWorktreeBranchesAsync("ws-1");
+
+        Assert.Equal("/api/worktreeManager/listBranches", handler.Requests[0].Uri.AbsolutePath);
+        using (var body = JsonDocument.Parse(handler.Requests[0].Body))
+        {
+            var input = body.RootElement.GetProperty("payload").GetProperty("args").GetProperty("input");
+            Assert.Equal("ws-1", input.GetProperty("workspaceId").GetString());
+        }
+
+        Assert.Equal(3, rows.Count);
+        Assert.True(rows[0].IsCurrent);
+        Assert.False(rows[1].CheckedOut);
+        Assert.True(rows[2].IsRemote);
+        Assert.Equal("origin/main", rows[2].DisplayName);
+    }
+
+    [Fact]
+    public async Task ListWorktreeBranches_FetchRemoteUsesTheFetchEndpoint()
+    {
+        var handler = new RecordingHttpHandler
+        {
+            Responder = request => RecordingHttpHandler.JsonResponse(
+                TestJson.SuccessFromRequest(request.Body, """{"ok":true,"value":{"ok":true,"value":[]}}"""))
+        };
+
+        await using var client = await ConnectedAsync(handler);
+        var rows = await client.ListWorktreeBranchesAsync("ws-1", fetchRemote: true);
+
+        Assert.Empty(rows);
+        Assert.Equal("/api/worktreeManager/fetchRemoteBranches", handler.Requests[0].Uri.AbsolutePath);
+    }
+
+    [Fact]
+    public async Task CreateWorktree_SendsBaseAndNewBranchAndParsesTheRecord()
+    {
+        const string created = """
+        {"ok":true,"value":{"ok":true,"value":{
+          "worktreeId":"wt_new","workspaceId":"ws-1",
+          "absolutePath":"D:\\repo\\.agents\\worktrees\\clutch\\wt_new",
+          "branch":"feature/new","status":"active","source":"plugin","baseBranch":"main","health":"ready"
+        }}}
+        """;
+        var handler = new RecordingHttpHandler
+        {
+            Responder = request => RecordingHttpHandler.JsonResponse(TestJson.SuccessFromRequest(request.Body, created))
+        };
+
+        await using var client = await ConnectedAsync(handler);
+        var worktree = await client.CreateWorktreeAsync("ws-1", "main", "feature/new");
+
+        Assert.Equal("/api/worktreeManager/createWorktree", handler.Requests[0].Uri.AbsolutePath);
+        using (var body = JsonDocument.Parse(handler.Requests[0].Body))
+        {
+            Assert.Equal("worktreeManager/createWorktree", body.RootElement.GetProperty("method").GetString());
+            var input = body.RootElement.GetProperty("payload").GetProperty("args").GetProperty("input");
+            Assert.Equal(new[] { "workspaceId", "branch", "newBranch" }, input.EnumerateObject().Select(p => p.Name));
+            Assert.Equal("main", input.GetProperty("branch").GetString());
+            Assert.Equal("feature/new", input.GetProperty("newBranch").GetString());
+        }
+
+        Assert.Equal("wt_new", worktree.WorktreeId);
+        Assert.Equal("feature/new", worktree.DisplayBranch);
+        Assert.True(worktree.IsAvailable);
+    }
+
+    [Fact]
+    public async Task CreateWorktree_PreservesBranchConflictCode()
+    {
+        var handler = new RecordingHttpHandler
+        {
+            Responder = request => RecordingHttpHandler.JsonResponse(TestJson.SuccessFromRequest(
+                request.Body,
+                """{"ok":true,"value":{"ok":false,"error":{"code":"WORKTREE_BRANCH_CONFLICT","message":"plot twist","details":{}}}}"""))
+        };
+
+        await using var client = await ConnectedAsync(handler);
+        var exception = await Assert.ThrowsAsync<DshRemoteException>(
+            () => client.CreateWorktreeAsync("ws-1", "main", "feature/new"));
+        Assert.Equal("WORKTREE_BRANCH_CONFLICT", exception.Code);
+    }
 }

@@ -35,6 +35,29 @@ public sealed record DshWorktree(
     public string DisplayBranch => string.IsNullOrWhiteSpace(CurrentBranch) ? Branch : CurrentBranch!;
 }
 
+/// <summary>
+/// One branch offered by the desktop's worktree manager (<c>worktreeManager/listBranches</c> /
+/// <c>fetchRemoteBranches</c>). Remote entries can seed a Worktree only together with a new local branch.
+/// </summary>
+public sealed record DshBranch(
+    string Name,
+    string? Ref = null,
+    string? Kind = null,
+    string? Remote = null,
+    bool IsCurrent = false,
+    bool CheckedOut = false)
+{
+    public bool IsRemote => string.Equals(Kind, "remote", StringComparison.Ordinal);
+
+    /// <summary>"main" for local branches, "origin/main" for a fetched remote branch.</summary>
+    public string DisplayName => IsRemote && !string.IsNullOrWhiteSpace(Remote) && !Name.StartsWith(Remote + "/", StringComparison.Ordinal)
+        ? Remote + "/" + Name
+        : Name;
+
+    /// <summary>Small label shown beside the branch in the picker.</summary>
+    public string StateLabel => IsCurrent ? "当前" : IsRemote ? "远端" : CheckedOut ? "已检出" : "本地";
+}
+
 /// <summary>One Session → Worktree relation (<c>worktreeManager/listBindings</c>).</summary>
 public sealed record DshWorktreeBinding(
     string WorkspaceId,
@@ -98,5 +121,26 @@ public interface IWorktreeClient
         string workspaceId,
         string worktreeId,
         string requestId,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Lists the base branches a new Worktree can start from. With <paramref name="fetchRemote"/> the plugin
+    /// fetches the configured remotes first (<c>worktreeManager/fetchRemoteBranches</c>), which needs network
+    /// access on the desktop and can take seconds.
+    /// </summary>
+    Task<IReadOnlyList<DshBranch>> ListWorktreeBranchesAsync(
+        string workspaceId,
+        bool fetchRemote = false,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Creates a new managed Worktree at <paramref name="newBranch"/> from <paramref name="baseBranch"/>.
+    /// The plugin creates the checkout; the caller then creates its first Session with
+    /// <see cref="CreateWorktreeSessionAsync"/>.
+    /// </summary>
+    Task<DshWorktree> CreateWorktreeAsync(
+        string workspaceId,
+        string baseBranch,
+        string newBranch,
         CancellationToken cancellationToken = default);
 }

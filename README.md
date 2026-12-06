@@ -1031,6 +1031,26 @@ SHA-256 `b6a3ed41…06880e4946`）。口令/指纹/备份要求/迁移步骤见 
 - 设计/契约/边界：[docs/worktree-remote.md](docs/worktree-remote.md)；协议示例：
   [docs/protocol-v1.md §6.2.1](docs/protocol-v1.md)。
 
+## 2026-12-07 工作树创建：手机端新建 worktree（未发布）
+
+1.10.0 只能把会话建到「已有」工作树里；本版补上创建工作树本身。
+
+- **入口**：Workspace 工具栏新增「＋ 工作树」（仅在桌面插件可用且该 Workspace 是 Git 仓库时出现），
+  打开页内对话框（不是 Popup，避免 Android 弹层卡死）。
+- **对话框**：基线分支选择（本地 + 已获取的远端分支，默认当前分支）、新分支名（默认 `dsh/<8 hex>`）、
+  「获取远端分支」。分支名先在手机端做保守校验，同名本地分支直接拒绝。
+- **链路**：`worktreeManager/createWorktree`（基线传 ref、`newBranch` 传新分支名）→ 刷新导航 → 选中新
+  worktree → `createWorktreeSession` → 打开会话。失败时对话框保持打开并显示原因；worktree 已建但会话
+  创建失败时保留 worktree 与目标，可直接再点「＋ 新建会话」。
+- **错误提示**：`WORKTREE_BRANCH_CONFLICT`、`WORKTREE_REQUIRES_INITIAL_COMMIT`、
+  `WORKTREE_MUTATION_BUSY`、`GIT_NOT_INSTALLED`、非 Git 仓库等均有中文指引。
+- **验证**：Core **202/202**、App **172/172**（新增分支列表/远端 fetch/createWorktree/对话框 7 条）；
+  Desktop 含 XAML 编译 0 warning 0 error；`--demo` 实拍
+  [新建对话框](docs/design/worktree/create-dialog.png)。
+- **未发布**：APK 未构建；建议版本 **1.11.0 (54)**，发布后补下载直链与 sha256。
+- 设计/契约：[docs/worktree-remote.md](docs/worktree-remote.md) §3.2.1；协议：
+  [docs/protocol-v1.md §6.2.1](docs/protocol-v1.md)。
+
 ## 许可证
 
 [MIT](LICENSE) © 2026 Feng

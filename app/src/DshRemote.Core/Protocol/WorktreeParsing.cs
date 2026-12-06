@@ -74,6 +74,51 @@ internal static class WorktreeParsing
         return new DshWorktreeSessionCreation(sessionId, bound, retryCreation, error, causeCode);
     }
 
+    public static IReadOnlyList<DshBranch> ParseBranches(JsonElement value)
+    {
+        var payload = Unwrap(value, "worktreeManager/listBranches");
+        if (payload.ValueKind != JsonValueKind.Array)
+        {
+            throw Invalid("worktree branch list must be an array");
+        }
+
+        var branches = new List<DshBranch>();
+        foreach (var item in payload.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            var name = DshParsing.GetString(item, "name");
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                continue;
+            }
+
+            branches.Add(new DshBranch(
+                name!,
+                DshParsing.GetString(item, "ref"),
+                DshParsing.GetString(item, "kind"),
+                DshParsing.GetString(item, "remote"),
+                DshParsing.GetBool(item, "isCurrent") ?? false,
+                DshParsing.GetBool(item, "checkedOut") ?? false));
+        }
+
+        return branches;
+    }
+
+    public static DshWorktree ParseCreatedWorktree(JsonElement value)
+    {
+        var payload = Unwrap(value, "worktreeManager/createWorktree");
+        if (payload.ValueKind != JsonValueKind.Object || ParseWorktree(payload) is not { } worktree)
+        {
+            throw Invalid("createWorktree result is not a Worktree record");
+        }
+
+        return worktree;
+    }
+
     private static DshWorktree? ParseWorktree(JsonElement item)
     {
         var worktreeId = DshParsing.GetString(item, "worktreeId");
